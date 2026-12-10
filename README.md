@@ -4,6 +4,8 @@ Save your Windows monitor layouts and switch between them from the system tray, 
 
 A layout stores the full display setup: which monitors are on, which one is primary, resolution, refresh rate, rotation and position. It uses the Windows display configuration API (`QueryDisplayConfig` / `SetDisplayConfig`), so it works with any GPU vendor. Single small exe, no admin rights needed.
 
+A layout can also switch each monitor's **input source** (DisplayPort, HDMI, USB-C…) over DDC/CI, so one click can send a shared monitor to another computer or bring it back.
+
 ## Install
 
 Download the latest release from [Releases](https://github.com/s-e-r-g/monitor-profiles/releases/latest):
@@ -30,6 +32,7 @@ Exit
 ```
 Save current layout as...
 Update layout with current   >
+Monitor inputs               >
 Rename                       >
 Delete                       >
 ------------------------------
@@ -39,7 +42,8 @@ Start with Windows
 
 - Click a layout to apply it. The tick marks the layout that matches the current setup.
 - **Options > Save current layout as...** stores what is on screen now.
-- **Options > Update layout with current** overwrites an existing layout with the current setup.
+- **Options > Update layout with current** overwrites an existing layout with the current setup (keeping its monitor input choices).
+- **Options > Monitor inputs** picks, per monitor, which input to switch to when the layout is applied (see below).
 
 ### Example: desk and laptop setups
 
@@ -47,6 +51,21 @@ Start with Windows
 2. Tray icon > **Options > Save current layout as...** > name it `Desk`.
 3. Undock or switch to the laptop screen only, then save it as `Laptop`.
 4. From now on, one click (or hotkey) on `Desk` / `Laptop` switches the whole setup.
+
+## Monitor inputs
+
+Saving a layout also records the input each monitor is showing. When the layout is applied, any monitor that is on a different input is switched back to it (after the layout itself is applied).
+
+**Options > Monitor inputs > *layout*...** shows every monitor in the layout, plus every other connected monitor (marked *off in layout*), with the inputs it reports over DDC/CI. Choose an input, or **Don't change** to leave that monitor alone. For example, a `Laptop on big screen` layout can switch the shared monitor to `HDMI 2` where the laptop is plugged in.
+
+Monitors that the layout turns off are handled too. Windows only talks DDC/CI to monitors that are part of the desktop, so their input is switched *before* the layout is applied. If such a monitor is already off when you apply the layout, the desktop is briefly extended onto all connected monitors to reach it (one extra screen flicker). For a monitor that is off while you open the dialog, the input list remembered from the last time it was on is shown.
+
+Notes:
+
+- DDC/CI must be turned on in the monitor's own on-screen menu. Monitors that don't answer are shown as *(no DDC/CI)*.
+- Input codes follow the MCCS standard (`0x0F` DisplayPort 1, `0x10` DisplayPort 2, `0x11` HDMI 1, `0x12` HDMI 2). Vendors use their own codes for others, e.g. USB-C is often `0x1B`, and shown as *Input 0x1B*.
+- Once a monitor is switched to another computer, Windows may drop it from the desktop. Some monitors stop listening to DDC/CI on inactive inputs, so switching back from this PC may not work on every model.
+- Docks, KVMs and DisplayLink adapters often don't pass DDC/CI through.
 
 ## Hotkeys
 
@@ -65,10 +84,12 @@ MonitorProfiles.exe                     # run in the system tray
 MonitorProfiles.exe --save  "Desk"      # save the current layout as "Desk"
 MonitorProfiles.exe --apply "Desk"      # apply layout "Desk"
 MonitorProfiles.exe --list              # list saved layouts
+MonitorProfiles.exe --monitors          # list monitors, current input and available inputs
+MonitorProfiles.exe --input 2 0x11      # switch monitor 2 (from --monitors) to HDMI 1 now
 MonitorProfiles.exe --exit              # close the running tray instance
 ```
 
-Short forms: `-s`, `-a`, `-l`. Exit code is `0` on success, non-zero on failure.
+Short forms: `-s`, `-a`, `-l`, `-m`, `-i`. Exit code is `0` on success, non-zero on failure.
 
 ### Example: switch layout from a script
 
@@ -89,7 +110,7 @@ Create a shortcut with target:
 
 ## Where data is stored
 
-- Layouts: `%APPDATA%\MonitorProfiles\*.mprof` (one file per layout; safe to back up).
+- Layouts: `%APPDATA%\MonitorProfiles\*.mprof` (one file per layout; safe to back up). Layouts saved by older versions still work; they just don't change inputs until you set some.
 - Settings and hotkeys: `HKCU\Software\MonitorProfiles`.
 
 A layout only applies if all its monitors are connected. Otherwise Windows rejects it and a notification explains why.

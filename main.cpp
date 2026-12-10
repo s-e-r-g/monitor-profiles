@@ -6,12 +6,15 @@
 // Stores the full display topology (which monitors are active, primary,
 // resolution, refresh rate, rotation, position) using the Windows CCD API
 // (QueryDisplayConfig / SetDisplayConfig). Works with any GPU vendor.
+// Optionally also switches each monitor's input source over DDC/CI (MCCS VCP 0x60).
 //
 // Usage:
 //   MonitorProfiles.exe                 run in system tray
 //   MonitorProfiles.exe --save  NAME    save current layout as NAME and exit
 //   MonitorProfiles.exe --apply NAME    apply layout NAME and exit
 //   MonitorProfiles.exe --list          list saved layouts
+//   MonitorProfiles.exe --monitors      list connected monitors and their inputs
+//   MonitorProfiles.exe --input N CODE  switch monitor N to input CODE (hex) now
 //
 // Optional global hotkeys (off by default; set up in tray menu > Options > Hotkeys...).
 // Until customised, Ctrl+Alt+1..9 apply profiles 1..9 (menu order).
@@ -28,7 +31,9 @@
 #include <shlobj.h>
 #include <commctrl.h>
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -44,11 +49,22 @@ struct AdapterRec {
     WCHAR path[128];
 };
 
+// Optional trailing section (older builds stop reading before it, so files stay compatible both ways).
+static const char kInputsMagic[4] = {'I', 'N', 'P', '1'};
+
+// Monitor input (DDC/CI VCP 0x60) to select after the layout is applied.
+struct InputRec {
+    WCHAR monitorId[128];  // monitor device path, as in DisplayConfig::monitorIds
+    WCHAR name[64];        // friendly name at save time, for display when the monitor is absent
+    UINT32 code;           // VCP 0x60 value; 0 = don't change
+};
+
 struct DisplayConfig {
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
     std::vector<AdapterRec> adapters;          // adapter LUID -> device path (LUIDs change across reboots)
     std::vector<std::wstring> monitorIds;      // per path: monitor device path (stable identity)
+    std::vector<InputRec> inputs;              // per monitor in the profile; may be empty (older profiles)
 };
 
 static std::wstring ProfilesDir() {
@@ -151,6 +167,7 @@ static LONG QueryConfig(UINT32 flags, DisplayConfig& cfg) {
 
     cfg.adapters.clear();
     cfg.monitorIds.clear();
+    cfg.inputs.clear();
     for (auto& p : cfg.paths) {
         AddAdapter(cfg.adapters, p.sourceInfo.adapterId);
         AddAdapter(cfg.adapters, p.targetInfo.adapterId);
@@ -160,13 +177,358 @@ static LONG QueryConfig(UINT32 flags, DisplayConfig& cfg) {
     return ERROR_SUCCESS;
 }
 
-static bool SaveProfile(const std::wstring& name, std::wstring& err) {
-    DisplayConfig cfg;
-    LONG rc = QueryConfig(QDC_ONLY_ACTIVE_PATHS, cfg);
-    if (rc != ERROR_SUCCESS) {
-        err = L"QueryDisplayConfig failed (" + std::to_wstring(rc) + L")";
+static bool LoadProfile(const std::wstring& name, DisplayConfig& cfg);
+
+// ---------------------------------------------------------------------------
+// Monitor inputs over DDC/CI (MCCS VCP code 0x60 "Input Source")
+// ---------------------------------------------------------------------------
+// dxva2.dll is loaded on first use, so the tray app pays nothing until inputs are touched
+// and no extra import library is needed for any of the build setups.
+
+#pragma pack(push, 1)
+struct PhysicalMonitor {  // layout of PHYSICAL_MONITOR
+    HANDLE handle;
+    WCHAR description[128];
+};
+#pragma pack(pop)
+
+static const BYTE kVcpInput = 0x60;
+
+struct Dxva2 {
+    BOOL(WINAPI* getNumber)(HMONITOR, LPDWORD) = nullptr;
+    BOOL(WINAPI* getPhysical)(HMONITOR, DWORD, PhysicalMonitor*) = nullptr;
+    BOOL(WINAPI* destroy)(HANDLE) = nullptr;
+    BOOL(WINAPI* getVcp)(HANDLE, BYTE, void*, LPDWORD, LPDWORD) = nullptr;
+    BOOL(WINAPI* setVcp)(HANDLE, BYTE, DWORD) = nullptr;
+    BOOL(WINAPI* capsLength)(HANDLE, LPDWORD) = nullptr;
+    BOOL(WINAPI* capsRequest)(HANDLE, LPSTR, DWORD) = nullptr;
+    bool ok = false;
+};
+
+template <class F>
+static void LoadProc(HMODULE m, const char* name, F& fn) {
+    fn = reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(m, name)));
+}
+
+static const Dxva2& Ddc() {
+    static Dxva2 d;
+    static bool tried = false;
+    if (tried) return d;
+    tried = true;
+    HMODULE m = LoadLibraryW(L"dxva2.dll");
+    if (!m) return d;
+    LoadProc(m, "GetNumberOfPhysicalMonitorsFromHMONITOR", d.getNumber);
+    LoadProc(m, "GetPhysicalMonitorsFromHMONITOR", d.getPhysical);
+    LoadProc(m, "DestroyPhysicalMonitor", d.destroy);
+    LoadProc(m, "GetVCPFeatureAndVCPFeatureReply", d.getVcp);
+    LoadProc(m, "SetVCPFeature", d.setVcp);
+    LoadProc(m, "GetCapabilitiesStringLength", d.capsLength);
+    LoadProc(m, "CapabilitiesRequestAndCapabilitiesReply", d.capsRequest);
+    d.ok = d.getNumber && d.getPhysical && d.destroy && d.getVcp && d.setVcp && d.capsLength && d.capsRequest;
+    return d;
+}
+
+static std::wstring SourceGdiName(const DISPLAYCONFIG_PATH_INFO& p) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME sn = {};
+    sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    sn.header.size = sizeof(sn);
+    sn.header.adapterId = p.sourceInfo.adapterId;
+    sn.header.id = p.sourceInfo.id;
+    if (DisplayConfigGetDeviceInfo(&sn.header) == ERROR_SUCCESS) return sn.viewGdiDeviceName;
+    return L"";
+}
+
+// A DDC/CI handle for one connected monitor, tied to the same identity the layouts use.
+struct PhysMon {
+    std::wstring id;    // monitor device path ("" if it could not be matched)
+    std::wstring name;  // friendly name
+    HANDLE handle;
+};
+
+struct EnumCtx {
+    const DisplayConfig* active;
+    std::vector<PhysMon>* out;
+};
+
+static BOOL CALLBACK EnumPhysProc(HMONITOR hm, HDC, LPRECT, LPARAM lp) {
+    auto* ctx = (EnumCtx*)lp;
+    const Dxva2& d = Ddc();
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    DWORD n = 0;
+    if (!GetMonitorInfoW(hm, &mi) || !d.getNumber(hm, &n) || n == 0) return TRUE;
+    std::vector<PhysicalMonitor> pm(n);
+    if (!d.getPhysical(hm, n, pm.data())) return TRUE;
+
+    // Active CCD paths showing this GDI source, in path order.
+    std::vector<size_t> paths;
+    for (size_t i = 0; i < ctx->active->paths.size(); ++i)
+        if (_wcsicmp(SourceGdiName(ctx->active->paths[i]).c_str(), mi.szDevice) == 0) paths.push_back(i);
+
+    // Several monitors on one source (clone mode): physical monitors come in the same order
+    // as the source's active monitor devices.
+    std::vector<std::wstring> ifaces;
+    DISPLAY_DEVICEW dd = {};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(mi.szDevice, i, &dd, EDD_GET_DEVICE_INTERFACE_NAME); ++i) {
+        if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) ifaces.push_back(dd.DeviceID);
+        dd.cb = sizeof(dd);
+    }
+
+    for (DWORD i = 0; i < n; ++i) {
+        PhysMon m;
+        m.handle = pm[i].handle;
+        if (n == 1 && paths.size() == 1)
+            m.id = ctx->active->monitorIds[paths[0]];
+        else if (i < ifaces.size())
+            m.id = ifaces[i];
+        for (size_t k = 0; k < ctx->active->paths.size(); ++k)
+            if (!m.id.empty() && _wcsicmp(ctx->active->monitorIds[k].c_str(), m.id.c_str()) == 0)
+                m.name = MonitorFriendlyName(ctx->active->paths[k]);
+        if (m.name.empty()) m.name = pm[i].description[0] ? pm[i].description : L"Display";
+        ctx->out->push_back(m);
+    }
+    return TRUE;
+}
+
+static std::vector<PhysMon> OpenPhysicalMonitors() {
+    std::vector<PhysMon> out;
+    DisplayConfig active;
+    if (!Ddc().ok || QueryConfig(QDC_ONLY_ACTIVE_PATHS, active) != ERROR_SUCCESS) return out;
+    EnumCtx ctx = {&active, &out};
+    EnumDisplayMonitors(nullptr, nullptr, EnumPhysProc, (LPARAM)&ctx);
+    return out;
+}
+
+static void ClosePhysicalMonitors(std::vector<PhysMon>& v) {
+    for (auto& m : v) Ddc().destroy(m.handle);
+    v.clear();
+}
+
+static const PhysMon* FindPhysMon(const std::vector<PhysMon>& v, const WCHAR* id) {
+    if (!id[0]) return nullptr;
+    for (auto& m : v)
+        if (_wcsicmp(m.id.c_str(), id) == 0) return &m;
+    return nullptr;
+}
+
+static bool ReadInput(HANDLE h, UINT32& code) {
+    DWORD cur = 0, max = 0;
+    if (!Ddc().getVcp(h, kVcpInput, nullptr, &cur, &max)) return false;
+    code = cur & 0xFF;  // some monitors put junk in the high byte
+    return code != 0;
+}
+
+// Input codes listed for VCP 0x60 in the monitor's capabilities string, e.g. "vcp(10 12 60(0F 11 12) D6)".
+static std::vector<UINT32> ParseInputCodes(const std::string& caps) {
+    std::vector<UINT32> out;
+    size_t p = 0;
+    while ((p = caps.find("vcp(", p)) != std::string::npos && p > 0 && isalpha((unsigned char)caps[p - 1])) ++p;
+    if (p == std::string::npos) return out;
+    auto hexval = [](char c) { return isdigit((unsigned char)c) ? c - '0' : (toupper((unsigned char)c) - 'A' + 10); };
+    // Codes and values are two hex digits each; some monitors omit the spaces between them.
+    auto token = [&](size_t& i, UINT32& v) {
+        while (i < caps.size() && caps[i] == ' ') ++i;
+        if (i + 1 >= caps.size() || !isxdigit((unsigned char)caps[i]) || !isxdigit((unsigned char)caps[i + 1]))
+            return false;
+        v = (UINT32)(hexval(caps[i]) * 16 + hexval(caps[i + 1]));
+        i += 2;
+        return true;
+    };
+    size_t i = p + 4;
+    UINT32 code = 0;
+    while (i < caps.size()) {
+        if (token(i, code)) {
+            while (i < caps.size() && caps[i] == ' ') ++i;
+            if (i < caps.size() && caps[i] == '(') {
+                ++i;
+                UINT32 v;
+                while (i < caps.size() && caps[i] != ')') {
+                    if (token(i, v)) {
+                        if (code == kVcpInput && std::find(out.begin(), out.end(), v) == out.end()) out.push_back(v);
+                    } else if (i < caps.size() && caps[i] != ')') {
+                        ++i;  // stray character
+                    }
+                }
+                ++i;  // ')'
+            }
+        } else if (i < caps.size() && caps[i] == ')') {
+            break;  // end of vcp(...)
+        } else {
+            ++i;
+        }
+    }
+    return out;
+}
+
+static std::vector<UINT32> ReadInputList(HANDLE h) {
+    DWORD len = 0;
+    if (!Ddc().capsLength(h, &len) || len == 0 || len > 65536) return {};
+    std::string caps(len, '\0');
+    if (!Ddc().capsRequest(h, &caps[0], len)) return {};
+    caps.resize(strlen(caps.c_str()));
+    return ParseInputCodes(caps);
+}
+
+// MCCS 2.2 names for VCP 0x60 values. Vendors add their own above 0x12 (e.g. USB-C is often 0x1B).
+static std::wstring InputName(UINT32 code) {
+    static const WCHAR* names[] = {nullptr,       L"VGA 1",       L"VGA 2",       L"DVI 1",       L"DVI 2",
+                                   L"Composite 1", L"Composite 2", L"S-Video 1",   L"S-Video 2",   L"Tuner 1",
+                                   L"Tuner 2",     L"Tuner 3",     L"Component 1", L"Component 2", L"Component 3",
+                                   L"DisplayPort 1", L"DisplayPort 2", L"HDMI 1",  L"HDMI 2"};
+    WCHAR hex[16];
+    swprintf(hex, 16, L"0x%02X", code);
+    if (code < sizeof(names) / sizeof(names[0]) && names[code]) return std::wstring(names[code]) + L" (" + hex + L")";
+    return std::wstring(L"Input ") + hex;
+}
+
+struct MonitorScan {
+    std::wstring id, name;
+    UINT32 current = 0;            // 0 = could not read
+    std::vector<UINT32> inputs;    // from the capabilities string; may be empty
+};
+
+// Input lists seen earlier, per monitor (HKCU\Software\MonitorProfiles\InputLists, value = monitor id).
+// Windows only talks DDC/CI to monitors that are part of the desktop, so for one that is off right now
+// the dialog shows the list remembered from the last time it was on.
+static const WCHAR* kInputListsKey = L"Software\\MonitorProfiles\\InputLists";
+
+static void CacheInputList(const std::wstring& id, const std::vector<UINT32>& codes) {
+    if (id.empty() || codes.empty()) return;
+    std::vector<BYTE> b;
+    for (UINT32 c : codes) b.push_back((BYTE)c);
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kInputListsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) ==
+        ERROR_SUCCESS) {
+        RegSetValueExW(k, id.c_str(), 0, REG_BINARY, b.data(), (DWORD)b.size());
+        RegCloseKey(k);
+    }
+}
+
+static std::vector<UINT32> CachedInputList(const std::wstring& id) {
+    BYTE b[256];
+    DWORD sz = sizeof(b);
+    std::vector<UINT32> out;
+    if (!id.empty() &&
+        RegGetValueW(HKEY_CURRENT_USER, kInputListsKey, id.c_str(), RRF_RT_REG_BINARY, nullptr, b, &sz) == ERROR_SUCCESS)
+        for (DWORD i = 0; i < sz; ++i) out.push_back(b[i]);
+    return out;
+}
+
+// Slow (DDC/CI capabilities can take a second per monitor): only for the CLI and the inputs dialog.
+static std::vector<MonitorScan> ScanMonitors() {
+    std::vector<MonitorScan> out;
+    auto mons = OpenPhysicalMonitors();
+    for (auto& m : mons) {
+        MonitorScan s;
+        s.id = m.id;
+        s.name = m.name;
+        ReadInput(m.handle, s.current);
+        s.inputs = ReadInputList(m.handle);
+        CacheInputList(s.id, s.inputs);
+        out.push_back(s);
+    }
+    ClosePhysicalMonitors(mons);
+    return out;
+}
+
+struct ConnectedMonitor {
+    std::wstring id, name;
+    bool active;  // part of the desktop right now (reachable over DDC/CI)
+};
+
+// Every monitor plugged in, whether or not Windows currently shows the desktop on it.
+static std::vector<ConnectedMonitor> ConnectedMonitors() {
+    std::vector<ConnectedMonitor> out;
+    DisplayConfig all;
+    if (QueryConfig(QDC_ALL_PATHS, all) != ERROR_SUCCESS) return out;
+    for (size_t i = 0; i < all.paths.size(); ++i) {
+        const auto& p = all.paths[i];
+        const std::wstring& id = all.monitorIds[i];
+        if (!p.targetInfo.targetAvailable || id.empty()) continue;
+        bool active = (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+        auto it = std::find_if(out.begin(), out.end(),
+                               [&](const ConnectedMonitor& m) { return _wcsicmp(m.id.c_str(), id.c_str()) == 0; });
+        if (it == out.end())
+            out.push_back({id, MonitorFriendlyName(p), active});
+        else
+            it->active = it->active || active;
+    }
+    return out;
+}
+
+static bool SwitchInput(HANDLE h, UINT32 code) {
+    UINT32 cur = 0;
+    if (ReadInput(h, cur) && cur == (code & 0xFF)) return true;  // re-selecting can blank some monitors
+    return Ddc().setVcp(h, kVcpInput, code) != 0;
+}
+
+// Make sure every monitor in the profile, and every monitor connected now (including ones this layout
+// turns off), has an input record. Profiles saved by older builds have none.
+static void EnsureInputRecs(DisplayConfig& cfg, const std::vector<MonitorScan>* scan = nullptr,
+                            const std::vector<ConnectedMonitor>* connected = nullptr) {
+    std::vector<std::wstring> ids;
+    for (size_t i = 0; i < cfg.paths.size() && i < cfg.monitorIds.size(); ++i) ids.push_back(cfg.monitorIds[i]);
+    if (connected)
+        for (auto& c : *connected) ids.push_back(c.id);
+    for (const std::wstring& id : ids) {
+        if (id.empty()) continue;
+        bool have = false;
+        for (auto& r : cfg.inputs)
+            if (_wcsicmp(r.monitorId, id.c_str()) == 0) have = true;
+        if (have) continue;
+        InputRec r = {};
+        wcsncpy(r.monitorId, id.c_str(), 127);
+        std::wstring name = L"Monitor " + std::to_wstring(cfg.inputs.size() + 1);
+        if (connected)
+            for (auto& c : *connected)
+                if (_wcsicmp(c.id.c_str(), id.c_str()) == 0) name = c.name;
+        if (scan)
+            for (auto& s : *scan)
+                if (_wcsicmp(s.id.c_str(), id.c_str()) == 0) name = s.name;
+        wcsncpy(r.name, name.c_str(), 63);
+        cfg.inputs.push_back(r);
+    }
+}
+
+// Switches every monitor of the profile that has an input set. Monitors that were just turned on
+// by the layout change can take a moment before they answer DDC/CI, so retry a couple of times.
+static bool ApplyInputs(const std::vector<InputRec>& recs, std::wstring& err) {
+    std::vector<const InputRec*> pending;
+    for (auto& r : recs)
+        if (r.code) pending.push_back(&r);
+    if (pending.empty()) return true;
+    if (!Ddc().ok) {
+        err = L"Monitor input switching (dxva2.dll) is not available on this system.";
         return false;
     }
+    for (int attempt = 0; attempt < 3 && !pending.empty(); ++attempt) {
+        if (attempt) Sleep(1000);
+        auto mons = OpenPhysicalMonitors();
+        bool anyPresent = false;
+        std::vector<const InputRec*> left;
+        for (auto* r : pending) {
+            const PhysMon* m = FindPhysMon(mons, r->monitorId);
+            if (m) anyPresent = true;
+            if (!m || !SwitchInput(m->handle, r->code)) left.push_back(r);
+        }
+        ClosePhysicalMonitors(mons);
+        pending.swap(left);
+        if (!anyPresent) break;  // none of them is connected: retrying won't help
+    }
+    for (auto* r : pending) {
+        if (!err.empty()) err += L" ";
+        err += std::wstring(r->name) + L": could not switch to " + InputName(r->code) + L".";
+    }
+    if (!pending.empty()) err += L" Is DDC/CI enabled in the monitor's menu?";
+    return pending.empty();
+}
+
+// ---------------------------------------------------------------------------
+// Profile files
+// ---------------------------------------------------------------------------
+
+static bool WriteProfile(const std::wstring& name, const DisplayConfig& cfg, std::wstring& err) {
     FILE* f = _wfopen(ProfilePath(name).c_str(), L"wb");
     if (!f) {
         err = L"Cannot write profile file";
@@ -185,8 +547,56 @@ static bool SaveProfile(const std::wstring& name, std::wstring& err) {
         wcsncpy(buf, id.c_str(), 127);
         fwrite(buf, sizeof(buf), 1, f);
     }
-    fclose(f);
-    return true;
+    UINT32 ni = (UINT32)cfg.inputs.size();
+    fwrite(kInputsMagic, 1, 4, f);
+    fwrite(&ni, 4, 1, f);
+    fwrite(cfg.inputs.data(), sizeof(InputRec), ni, f);
+    bool ok = !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) err = L"Cannot write profile file";
+    return ok;
+}
+
+// Saves the current layout. Each monitor's input is captured as it is now, unless `keepInputs`
+// and the existing profile already has a choice for that monitor (used by "Update layout").
+static bool SaveProfile(const std::wstring& name, std::wstring& err, bool keepInputs = false) {
+    DisplayConfig cfg;
+    LONG rc = QueryConfig(QDC_ONLY_ACTIVE_PATHS, cfg);
+    if (rc != ERROR_SUCCESS) {
+        err = L"QueryDisplayConfig failed (" + std::to_wstring(rc) + L")";
+        return false;
+    }
+    DisplayConfig old;
+    bool haveOld = keepInputs && LoadProfile(name, old);
+    auto mons = OpenPhysicalMonitors();
+    for (size_t i = 0; i < cfg.paths.size(); ++i) {
+        const std::wstring& id = cfg.monitorIds[i];
+        if (id.empty()) continue;
+        InputRec r = {};
+        wcsncpy(r.monitorId, id.c_str(), 127);
+        wcsncpy(r.name, MonitorFriendlyName(cfg.paths[i]).c_str(), 63);
+        bool kept = false;
+        if (haveOld)
+            for (auto& o : old.inputs)
+                if (_wcsicmp(o.monitorId, r.monitorId) == 0) {
+                    r.code = o.code;
+                    kept = true;
+                }
+        if (!kept)
+            if (const PhysMon* m = FindPhysMon(mons, r.monitorId)) ReadInput(m->handle, r.code);
+        cfg.inputs.push_back(r);
+    }
+    ClosePhysicalMonitors(mons);
+    // Keep choices for monitors this layout turns off ("off in layout" rows of the inputs dialog).
+    if (haveOld)
+        for (auto& o : old.inputs) {
+            if (!o.code) continue;
+            bool have = false;
+            for (auto& r : cfg.inputs)
+                if (_wcsicmp(r.monitorId, o.monitorId) == 0) have = true;
+            if (!have) cfg.inputs.push_back(o);
+        }
+    return WriteProfile(name, cfg, err);
 }
 
 static bool LoadProfile(const std::wstring& name, DisplayConfig& cfg) {
@@ -196,6 +606,7 @@ static bool LoadProfile(const std::wstring& name, DisplayConfig& cfg) {
     UINT32 np = 0, nm = 0, na = 0;
     bool ok = fread(magic, 1, 4, f) == 4 && memcmp(magic, kMagic, 4) == 0 && fread(&np, 4, 1, f) == 1 &&
               fread(&nm, 4, 1, f) == 1 && fread(&na, 4, 1, f) == 1 && np < 256 && nm < 1024 && na < 64;
+    cfg.inputs.clear();
     if (ok) {
         cfg.paths.resize(np);
         cfg.modes.resize(nm);
@@ -209,6 +620,17 @@ static bool LoadProfile(const std::wstring& name, DisplayConfig& cfg) {
             ok = fread(buf, sizeof(buf), 1, f) == 1;
             buf[127] = 0;
             cfg.monitorIds.push_back(buf);
+        }
+        // Optional inputs section; a missing or damaged one just means "don't touch inputs".
+        UINT32 ni = 0;
+        if (ok && fread(magic, 1, 4, f) == 4 && memcmp(magic, kInputsMagic, 4) == 0 && fread(&ni, 4, 1, f) == 1 &&
+            ni < 256) {
+            cfg.inputs.resize(ni);
+            if (fread(cfg.inputs.data(), sizeof(InputRec), ni, f) != ni) cfg.inputs.clear();
+            for (auto& r : cfg.inputs) {
+                r.monitorId[127] = 0;
+                r.name[63] = 0;
+            }
         }
     }
     fclose(f);
@@ -246,21 +668,46 @@ static bool ApplyProfile(const std::wstring& name, std::wstring& err) {
     }
     RemapAdapters(cfg);
 
+    // Inputs for monitors this layout turns off must be switched while Windows still drives them:
+    // DDC/CI only reaches monitors that are part of the desktop.
+    std::vector<InputRec> before, after;
+    for (auto& r : cfg.inputs) {
+        if (!r.code) continue;
+        bool inLayout = false;
+        for (auto& id : cfg.monitorIds)
+            if (_wcsicmp(id.c_str(), r.monitorId) == 0) inLayout = true;
+        (inLayout ? after : before).push_back(r);
+    }
+    std::wstring inErr;
+    bool inOk = true;
+    if (!before.empty()) {
+        // A monitor that is off right now: extend the desktop onto every connected monitor for a moment.
+        bool needExtend = false;
+        for (auto& c : ConnectedMonitors())
+            for (auto& r : before)
+                if (!c.active && _wcsicmp(c.id.c_str(), r.monitorId) == 0) needExtend = true;
+        if (needExtend) SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+        inOk = ApplyInputs(before, inErr);
+    }
+
     const UINT32 flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES;
     LONG rc = SetDisplayConfig((UINT32)cfg.paths.size(), cfg.paths.data(), (UINT32)cfg.modes.size(),
                                cfg.modes.data(), flags);
     if (rc != ERROR_SUCCESS) {
         // Fallback: let the driver pick target timings, keep resolution/position.
-        for (auto& p : cfg.paths) p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        rc = SetDisplayConfig((UINT32)cfg.paths.size(), cfg.paths.data(), (UINT32)cfg.modes.size(),
-                              cfg.modes.data(), flags);
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths = cfg.paths;
+        for (auto& p : paths) p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        rc = SetDisplayConfig((UINT32)paths.size(), paths.data(), (UINT32)cfg.modes.size(), cfg.modes.data(), flags);
     }
-    if (rc != ERROR_SUCCESS) {
+    if (rc != ERROR_SUCCESS)
         err = L"Windows rejected the layout (error " + std::to_wstring(rc) +
               L"). Is every monitor in this profile connected and powered?";
-        return false;
-    }
-    return true;
+
+    // Inputs go after the layout: a monitor the layout just turned on only answers DDC/CI once it is active.
+    // Done even if the layout failed, so a profile can still pull a monitor back to this PC.
+    if (!ApplyInputs(after, inErr)) inOk = false;
+    if (!inOk) err += (err.empty() ? L"" : L" ") + inErr;
+    return rc == ERROR_SUCCESS && inOk;
 }
 
 // Signature of a layout: per active monitor, its identity + position + size + rotation.
@@ -664,6 +1111,123 @@ static bool SetupHotkeys(const std::vector<std::wstring>& profiles, const std::v
 }
 
 // ---------------------------------------------------------------------------
+// Monitor inputs dialog (per profile)
+// ---------------------------------------------------------------------------
+
+struct InputsDlgState {
+    bool done = false;
+    bool ok = false;
+    std::vector<HWND> combos;
+    std::vector<UINT32> result;
+};
+
+static LRESULT CALLBACK InputsDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = (InputsDlgState*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    switch (msg) {
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            st->result.clear();
+            for (HWND c : st->combos) {
+                LRESULT sel = SendMessageW(c, CB_GETCURSEL, 0, 0);
+                st->result.push_back(sel == CB_ERR ? 0 : (UINT32)SendMessageW(c, CB_GETITEMDATA, sel, 0));
+            }
+            st->ok = true;
+        }
+        if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+            st->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        st->done = true;
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// Lets the user pick, per monitor of profile `name`, which input to select when the profile is applied.
+static bool SetupInputs(const std::wstring& name, std::wstring& err) {
+    DisplayConfig cfg;
+    if (!LoadProfile(name, cfg)) {
+        err = L"Cannot read profile \"" + name + L"\"";
+        return false;
+    }
+    HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    std::vector<MonitorScan> scan = ScanMonitors();
+    std::vector<ConnectedMonitor> connected = ConnectedMonitors();
+    SetCursor(old);
+    EnsureInputRecs(cfg, &scan, &connected);
+
+    RegisterDialogClass(L"MonitorProfilesInputs", InputsDlgProc);
+    HFONT font = DialogFont();
+    const int rowH = 34, top = 64;
+    int rows = std::max<int>(1, (int)cfg.inputs.size());
+    int listBottom = top + rows * rowH;
+    InputsDlgState st;
+    HWND dlg = CreateDialogWindow(L"MonitorProfilesInputs", (L"Monitor inputs - " + name).c_str(), S(540),
+                                  S(listBottom + 48), &st);
+    AddControl(dlg, L"STATIC",
+               L"Input to switch each monitor to when this layout is applied, including monitors the layout "
+               L"turns off. Needs DDC/CI turned on in the monitor's own menu.",
+               0, 12, 10, 516, 44, 0, font);
+    if (cfg.inputs.empty())
+        AddControl(dlg, L"STATIC", L"(no monitors connected)", 0, 12, top + 4, 516, 20, 0, font);
+
+    static const UINT32 kCommon[] = {0x0F, 0x10, 0x11, 0x12, 0x03, 0x01};
+    for (size_t i = 0; i < cfg.inputs.size(); ++i) {
+        const InputRec& r = cfg.inputs[i];
+        const MonitorScan* s = nullptr;
+        for (auto& m : scan)
+            if (_wcsicmp(m.id.c_str(), r.monitorId) == 0) s = &m;
+
+        bool inLayout = false, isConnected = false;
+        for (auto& id : cfg.monitorIds)
+            if (_wcsicmp(id.c_str(), r.monitorId) == 0) inLayout = true;
+        for (auto& cm : connected)
+            if (_wcsicmp(cm.id.c_str(), r.monitorId) == 0) isConnected = true;
+
+        std::wstring label = s ? s->name : r.name;
+        if (!inLayout) label += L" - off in layout";
+        if (!isConnected && !s) label += L" (not connected)";
+        else if (s && !s->current) label += L" (no DDC/CI)";
+        int y = top + (int)i * rowH;
+        AddControl(dlg, L"STATIC", label.c_str(), SS_ENDELLIPSIS | SS_NOPREFIX, 12, y + 4, 260, 20, 0, font);
+        HWND c = AddControl(dlg, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 278, y, 250, 240, 0,
+                            font);
+
+        // Choices: what the monitor reports, else the common MCCS codes; plus the saved and current values.
+        std::vector<UINT32> codes;
+        if (s && !s->inputs.empty())
+            codes = s->inputs;
+        else
+            codes = CachedInputList(r.monitorId);  // monitor is off now: list from when it was last on
+        if (codes.empty()) codes.assign(std::begin(kCommon), std::end(kCommon));
+        for (UINT32 extra : {r.code, s ? s->current : 0u})
+            if (extra && std::find(codes.begin(), codes.end(), extra) == codes.end()) codes.push_back(extra);
+
+        auto add = [&](const std::wstring& text, UINT32 code) {
+            LRESULT idx = SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)text.c_str());
+            SendMessageW(c, CB_SETITEMDATA, idx, code);
+            if (code == r.code) SendMessageW(c, CB_SETCURSEL, idx, 0);
+        };
+        add(L"Don't change", 0);
+        for (UINT32 code : codes)
+            add(InputName(code) + (s && s->current == code ? L"  - now" : L""), code);
+        st.combos.push_back(c);
+    }
+    AddControl(dlg, L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, 356, listBottom + 8, 84, 28, IDOK, font);
+    AddControl(dlg, L"BUTTON", L"Cancel", WS_TABSTOP, 444, listBottom + 8, 84, 28, IDCANCEL, font);
+
+    RunDialog(dlg, st.combos.empty() ? nullptr : st.combos[0], st.done);
+    DeleteObject(font);
+    if (!st.ok) return true;
+    for (size_t i = 0; i < cfg.inputs.size() && i < st.result.size(); ++i) cfg.inputs[i].code = st.result[i];
+    return WriteProfile(name, cfg, err);
+}
+
+// ---------------------------------------------------------------------------
 // Tray app
 // ---------------------------------------------------------------------------
 
@@ -677,6 +1241,7 @@ enum {
     ID_DELETE_BASE = 3000,  // + profile index
     ID_RENAME_BASE = 4000,  // + profile index
     ID_OVERWRITE_BASE = 5000,
+    ID_INPUTS_BASE = 6000,
     HOTKEY_BASE = 100,
 };
 
@@ -767,11 +1332,13 @@ static void ShowMenuImpl() {
     HMENU del = CreatePopupMenu();
     HMENU ren = CreatePopupMenu();
     HMENU ovr = CreatePopupMenu();
+    HMENU inp = CreatePopupMenu();
 
     // Options submenu: everything that is not "switch to a layout".
     UINT sub = g_profiles.empty() ? MF_GRAYED : 0;
     AppendMenuW(opt, MF_STRING, ID_SAVE, L"Save current layout as...");
     AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)ovr, L"Update layout with current");
+    AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)inp, L"Monitor inputs");
     AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)ren, L"Rename");
     AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)del, L"Delete");
     AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
@@ -797,6 +1364,7 @@ static void ShowMenuImpl() {
         AppendMenuW(del, MF_STRING, ID_DELETE_BASE + i, g_profiles[i].c_str());
         AppendMenuW(ren, MF_STRING, ID_RENAME_BASE + i, g_profiles[i].c_str());
         AppendMenuW(ovr, MF_STRING, ID_OVERWRITE_BASE + i, g_profiles[i].c_str());
+        AppendMenuW(inp, MF_STRING, ID_INPUTS_BASE + i, (g_profiles[i] + L"...").c_str());
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
@@ -847,10 +1415,13 @@ static void ShowMenuImpl() {
         }
     } else if (cmd >= ID_OVERWRITE_BASE && cmd < ID_OVERWRITE_BASE + 1000) {
         std::wstring err, n = g_profiles[cmd - ID_OVERWRITE_BASE];
-        if (SaveProfile(n, err))
+        if (SaveProfile(n, err, true))
             Notify(L"Layout updated", n);
         else
             Notify(L"Save failed", err, true);
+    } else if (cmd >= ID_INPUTS_BASE && cmd < ID_INPUTS_BASE + 1000) {
+        std::wstring err, n = g_profiles[cmd - ID_INPUTS_BASE];
+        if (!SetupInputs(n, err)) Notify(L"Could not change monitor inputs", err, true);
     }
 }
 
@@ -942,12 +1513,55 @@ static int RunCli(int argc, wchar_t** argv) {
             wprintf(L"\n");
         }
         return 0;
+    } else if (cmd == L"--monitors" || cmd == L"-m") {
+        auto scan = ScanMonitors();
+        wprintf(L"\n");
+        if (!Ddc().ok) wprintf(L"DDC/CI (dxva2.dll) is not available on this system.\n");
+        else if (scan.empty()) wprintf(L"No monitors found.\n");
+        for (size_t i = 0; i < scan.size(); ++i) {
+            const auto& m = scan[i];
+            wprintf(L"%zu  %ls\n", i + 1, m.name.c_str());
+            if (!m.current) {
+                wprintf(L"     no DDC/CI reply (turn DDC/CI on in the monitor's menu)\n");
+                continue;
+            }
+            wprintf(L"     current:   %ls\n", InputName(m.current).c_str());
+            wprintf(L"     available: ");
+            if (m.inputs.empty()) wprintf(L"(not listed by the monitor)");
+            for (size_t k = 0; k < m.inputs.size(); ++k)
+                wprintf(L"%ls%ls", k ? L", " : L"", InputName(m.inputs[k]).c_str());
+            wprintf(L"\n");
+        }
+        for (auto& c : ConnectedMonitors())
+            if (!c.active)
+                wprintf(L"-  %ls\n     off in Windows: DDC/CI only reaches monitors on the desktop\n", c.name.c_str());
+        return 0;
+    } else if ((cmd == L"--input" || cmd == L"-i") && argc >= 4) {
+        unsigned long idx = wcstoul(argv[2], nullptr, 10);
+        const wchar_t* c = argv[3];
+        if (c[0] == L'0' && (c[1] == L'x' || c[1] == L'X')) c += 2;
+        wchar_t* end = nullptr;
+        unsigned long code = wcstoul(c, &end, 16);
+        auto mons = OpenPhysicalMonitors();
+        if (!*c || *end || code == 0 || code > 0xFF)
+            err = L"Input code must be a hex number from --monitors, e.g. 0x11";
+        else if (idx == 0 || idx > mons.size())
+            err = L"No monitor " + std::wstring(argv[2]) + L"; see --monitors";
+        else if (!SwitchInput(mons[idx - 1].handle, (UINT32)code))
+            err = mons[idx - 1].name + L" did not accept the input change (is DDC/CI on?)";
+        ClosePhysicalMonitors(mons);
+        if (err.empty()) {
+            wprintf(L"\nSwitched monitor %lu to %ls\n", idx, InputName((UINT32)code).c_str());
+            return 0;
+        }
     } else {
         wprintf(L"\nUsage:\n"
                 L"  MonitorProfiles.exe                run in system tray\n"
                 L"  MonitorProfiles.exe --save NAME    save current monitor layout\n"
                 L"  MonitorProfiles.exe --apply NAME   apply a saved layout\n"
-                L"  MonitorProfiles.exe --list         list saved layouts\n");
+                L"  MonitorProfiles.exe --list         list saved layouts\n"
+                L"  MonitorProfiles.exe --monitors     list monitors and their inputs (DDC/CI)\n"
+                L"  MonitorProfiles.exe --input N CODE switch monitor N to input CODE (hex) now\n");
         return 1;
     }
     fwprintf(stderr, L"\nError: %ls\n", err.c_str());
