@@ -26,6 +26,7 @@
 #define _UNICODE
 #endif
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX  // MSVC's windows.h otherwise defines min/max macros that break std::min/std::max
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
