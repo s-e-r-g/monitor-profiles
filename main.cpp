@@ -670,7 +670,6 @@ static bool SetupHotkeys(const std::vector<std::wstring>& profiles, const std::v
 #define WM_TRAY (WM_APP + 1)
 enum {
     ID_SAVE = 1000,
-    ID_OPEN_FOLDER,
     ID_AUTOSTART,
     ID_HOTKEY_SETUP,
     ID_EXIT,
@@ -720,10 +719,8 @@ static void RefreshProfilesAndHotkeys() {
 
 static void DoApply(size_t idx) {
     if (idx >= g_profiles.size()) return;
-    std::wstring err;
-    if (ApplyProfile(g_profiles[idx], err))
-        Notify(L"Monitor layout applied", g_profiles[idx]);
-    else
+    std::wstring err;  // success is visible on screen; only report failures
+    if (!ApplyProfile(g_profiles[idx], err))
         Notify(L"Could not apply \"" + g_profiles[idx] + L"\"", err, true);
 }
 
@@ -773,7 +770,6 @@ static void ShowMenuImpl() {
     AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(opt, MF_STRING, ID_HOTKEY_SETUP, L"Hotkeys...");
     AppendMenuW(opt, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, L"Start with Windows");
-    AppendMenuW(opt, MF_STRING, ID_OPEN_FOLDER, L"Open profiles folder");
 
     AppendMenuW(m, MF_POPUP, (UINT_PTR)opt, L"Options");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -808,8 +804,6 @@ static void ShowMenuImpl() {
     if (cmd == ID_SAVE) {
         std::wstring name = L"Layout " + std::to_wstring(g_profiles.size() + 1);
         if (PromptText(L"Save monitor layout", L"Name for the current monitor layout:", name)) DoSave(name);
-    } else if (cmd == ID_OPEN_FOLDER) {
-        ShellExecuteW(nullptr, L"open", ProfilesDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (cmd == ID_AUTOSTART) {
         SetAutostart(!AutostartEnabled());
     } else if (cmd == ID_HOTKEY_SETUP) {

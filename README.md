@@ -35,7 +35,6 @@ Delete                       >
 ------------------------------
 Hotkeys...
 Start with Windows
-Open profiles folder
 ```
 
 - Click a layout to apply it. The tick marks the layout that matches the current setup.

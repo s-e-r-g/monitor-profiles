@@ -7,7 +7,7 @@ Unicode true
 
 !define APPNAME   "Monitor Profiles"
 !define APPEXE    "MonitorProfiles.exe"
-!define VERSION   "1.0.0"
+!define VERSION   "1.0.1"
 !define PUBLISHER "Serhii Ponomarenko"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorProfiles"
 !define RUNKEY    "Software\Microsoft\Windows\CurrentVersion\Run"
