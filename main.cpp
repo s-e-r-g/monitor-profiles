@@ -1408,19 +1408,19 @@ static LRESULT CALLBACK IdentifyProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, GetSysColor(COLOR_HIGHLIGHTTEXT));
         if (info) {
-            HFONT big = CreateFontW(-(rc.bottom * 11 / 20), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+            HFONT numberFont = CreateFontW(-(rc.bottom * 11 / 20), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                                     CLEARTYPE_QUALITY, 0, L"Segoe UI");
-            HFONT small = DialogFont();
+            HFONT nameFont = DialogFont();
             RECT nr = {rc.left, rc.top, rc.right, rc.bottom * 3 / 4};
-            HGDIOBJ old = SelectObject(dc, big);
+            HGDIOBJ old = SelectObject(dc, numberFont);
             DrawTextW(dc, info->number.c_str(), -1, &nr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(dc, small);
+            SelectObject(dc, nameFont);
             RECT tr = {rc.left + S(8), nr.bottom - S(6), rc.right - S(8), rc.bottom - S(6)};
             DrawTextW(dc, info->name.c_str(), -1, &tr,
                       DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(dc, old);
-            DeleteObject(big);
-            DeleteObject(small);
+            DeleteObject(numberFont);
+            DeleteObject(nameFont);
         }
         EndPaint(h, &ps);
         return 0;
