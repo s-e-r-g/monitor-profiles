@@ -30,7 +30,7 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 Serhii Ponomarenko. MIT Lic
 !define MUI_ICON   "app.ico"
 !define MUI_UNICON "app.ico"
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TEXT "This will install ${APPNAME} ${VERSION}.$\r$\n$\r$\nSave your monitor layouts (which screens are on, primary, resolution, refresh rate, rotation, position) and switch between them from the system tray or with Ctrl+Alt+1...9.$\r$\n$\r$\nNo administrator rights are required."
+!define MUI_WELCOMEPAGE_TEXT "This will install ${APPNAME} ${VERSION}.$\r$\n$\r$\nSave your monitor layouts (which screens are on, primary, resolution, refresh rate, rotation, position) and switch between them from the system tray.$\r$\n$\r$\nNo administrator rights are required."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APPEXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Start ${APPNAME} now"
 
@@ -118,6 +118,7 @@ Section "Uninstall"
   Delete "$DESKTOP\${APPNAME}.lnk"
   DeleteRegValue HKCU "${RUNKEY}" "MonitorProfiles"
   DeleteRegKey   HKCU "${UNINSTKEY}"
+  DeleteRegKey   HKCU "Software\MonitorProfiles"
 
   ; Saved layouts live in %APPDATA%\MonitorProfiles — keep them unless asked.
   IfFileExists "$APPDATA\MonitorProfiles\*.*" 0 done

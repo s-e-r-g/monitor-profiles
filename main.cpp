@@ -13,7 +13,8 @@
 //   MonitorProfiles.exe --apply NAME    apply layout NAME and exit
 //   MonitorProfiles.exe --list          list saved layouts
 //
-// Hotkeys (while tray app runs): Ctrl+Alt+1..9 apply profiles 1..9 (menu order).
+// Optional hotkeys (off by default; enable in the tray menu):
+// Ctrl+Alt+1..9 apply profiles 1..9 (menu order).
 
 #ifndef UNICODE
 #define UNICODE
@@ -303,6 +304,30 @@ static std::wstring DescribeProfile(const DisplayConfig& cfg) {
 }
 
 // ---------------------------------------------------------------------------
+// Settings (HKCU\Software\MonitorProfiles)
+// ---------------------------------------------------------------------------
+
+static const WCHAR* kSettingsKey = L"Software\\MonitorProfiles";
+
+static DWORD GetSetting(const WCHAR* name, DWORD def) {
+    DWORD v = def, sz = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, name, RRF_RT_REG_DWORD, nullptr, &v, &sz) != ERROR_SUCCESS)
+        return def;
+    return v;
+}
+
+static void SetSetting(const WCHAR* name, DWORD v) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) ==
+        ERROR_SUCCESS) {
+        RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+        RegCloseKey(k);
+    }
+}
+
+static bool HotkeysEnabled() { return GetSetting(L"HotkeysEnabled", 0) != 0; }  // off by default
+
+// ---------------------------------------------------------------------------
 // Autostart
 // ---------------------------------------------------------------------------
 
@@ -438,6 +463,7 @@ enum {
     ID_SAVE = 1000,
     ID_OPEN_FOLDER,
     ID_AUTOSTART,
+    ID_HOTKEYS,
     ID_EXIT,
     ID_APPLY_BASE = 2000,   // + profile index
     ID_DELETE_BASE = 3000,  // + profile index
@@ -452,6 +478,7 @@ static NOTIFYICONDATAW g_nid;
 static UINT g_taskbarCreated;
 static std::vector<std::wstring> g_profiles;
 static int g_hotkeyCount = 0;
+static bool g_hotkeyOk[9];  // false if another app already owns that combination
 
 static void Notify(const std::wstring& title, const std::wstring& text, bool error = false) {
     NOTIFYICONDATAW n = g_nid;
@@ -465,9 +492,9 @@ static void Notify(const std::wstring& title, const std::wstring& text, bool err
 static void RefreshProfilesAndHotkeys() {
     for (int i = 0; i < g_hotkeyCount; ++i) UnregisterHotKey(g_wnd, HOTKEY_BASE + i);
     g_profiles = ListProfiles();
-    g_hotkeyCount = (int)std::min<size_t>(g_profiles.size(), 9);
+    g_hotkeyCount = HotkeysEnabled() ? (int)std::min<size_t>(g_profiles.size(), 9) : 0;
     for (int i = 0; i < g_hotkeyCount; ++i)
-        RegisterHotKey(g_wnd, HOTKEY_BASE + i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '1' + i);
+        g_hotkeyOk[i] = RegisterHotKey(g_wnd, HOTKEY_BASE + i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '1' + i) != 0;
 }
 
 static void DoApply(size_t idx) {
@@ -527,7 +554,8 @@ static void ShowMenuImpl() {
             std::wstring d = DescribeProfile(pc);
             if (!d.empty()) label += L"   (" + d + L")";
         }
-        if (i < 9) label += L"\tCtrl+Alt+" + std::to_wstring(i + 1);
+        if ((int)i < g_hotkeyCount)
+            label += L"\tCtrl+Alt+" + std::to_wstring(i + 1) + (g_hotkeyOk[i] ? L"" : L" (in use)");
         AppendMenuW(m, MF_STRING | (current ? MF_CHECKED : 0), ID_APPLY_BASE + i, label.c_str());
         AppendMenuW(del, MF_STRING, ID_DELETE_BASE + i, g_profiles[i].c_str());
         AppendMenuW(ren, MF_STRING, ID_RENAME_BASE + i, g_profiles[i].c_str());
@@ -542,6 +570,7 @@ static void ShowMenuImpl() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_OPEN_FOLDER, L"Open profiles folder");
     AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, L"Start with Windows");
+    AppendMenuW(m, MF_STRING | (HotkeysEnabled() ? MF_CHECKED : 0), ID_HOTKEYS, L"Enable hotkeys (Ctrl+Alt+1...9)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
 
@@ -559,6 +588,9 @@ static void ShowMenuImpl() {
         ShellExecuteW(nullptr, L"open", ProfilesDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (cmd == ID_AUTOSTART) {
         SetAutostart(!AutostartEnabled());
+    } else if (cmd == ID_HOTKEYS) {
+        SetSetting(L"HotkeysEnabled", HotkeysEnabled() ? 0 : 1);
+        RefreshProfilesAndHotkeys();
     } else if (cmd == ID_EXIT) {
         DestroyWindow(g_wnd);
     } else if (cmd >= ID_APPLY_BASE && cmd < ID_APPLY_BASE + 1000) {
