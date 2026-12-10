@@ -44,10 +44,12 @@ Start with Windows
 
 The list on the left shows every saved layout; *(current)* marks the one on screen now. For the selected layout the window shows:
 
-- its monitors: resolution, position, refresh rate, rotation and which one is primary;
-- **Rename...**, **Update with current** (replace the layout with what is on screen now, keeping its input choices) and **Delete**;
+- a picture of its monitors, arranged as in Windows display settings: number, name, resolution and refresh rate, primary, rotation, and the input it switches to. Monitors the layout turns off are shown dashed underneath. Click a monitor to jump to its input;
+- **Rename...**, **Update with current** (replace the layout with what is on screen now, keeping its input choices), **Delete** and **Identify** (see below);
 - its **Hotkey**, plus **Enable global hotkeys** at the bottom;
 - the input each monitor is switched to when the layout is applied (see [Monitor inputs](#monitor-inputs)).
+
+Each monitor has a fixed number that is the same in every layout, in this window and on the command line (`--monitors`, `--input`). Monitors are numbered left to right the first time the app sees them; a new monitor gets the next free number. **Identify** shows each number in large type on the screen itself for 3 seconds (click it to close it sooner); it works for the monitors that are on right now, whichever layout is selected.
 
 Nothing is saved until you press **OK**; **Cancel** throws all changes away. The window opens straight away and reads the monitors over DDC/CI in the background (this can take a second per monitor); until that is done the inputs section says *Reading monitors over DDC/CI...* and **Update with current** is unavailable.
 

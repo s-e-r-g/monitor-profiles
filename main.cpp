@@ -457,6 +457,76 @@ static std::vector<ConnectedMonitor> ConnectedMonitors() {
     return out;
 }
 
+// Stable monitor numbers: the same physical monitor has the same number in every layout, in the editor and
+// on the command line, whatever Windows calls it today (HKCU\Software\MonitorProfiles\MonitorNumbers,
+// value name = monitor id). New monitors get the next free number when they are first seen.
+static const WCHAR* kMonitorNumbersKey = L"Software\\MonitorProfiles\\MonitorNumbers";
+
+static DWORD MonitorNumber(const std::wstring& id) {
+    DWORD v = 0, sz = sizeof(v);
+    if (id.empty() ||
+        RegGetValueW(HKEY_CURRENT_USER, kMonitorNumbersKey, id.c_str(), RRF_RT_REG_DWORD, nullptr, &v, &sz) !=
+            ERROR_SUCCESS)
+        return 0;
+    return v;
+}
+
+// Numbers every monitor in `ids` that has none yet, in the order given.
+static void NumberMonitors(const std::vector<std::wstring>& ids) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kMonitorNumbersKey, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
+                        nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return;
+    DWORD top = 0;
+    WCHAR name[512];
+    for (DWORD i = 0;; ++i) {
+        DWORD nl = 512, type = 0, v = 0, vs = sizeof(v);
+        LONG rc = RegEnumValueW(k, i, name, &nl, nullptr, &type, (BYTE*)&v, &vs);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc == ERROR_SUCCESS && type == REG_DWORD) top = std::max(top, v);
+    }
+    for (auto& id : ids) {
+        DWORD v = 0, vs = sizeof(v);
+        if (id.empty() || RegQueryValueExW(k, id.c_str(), nullptr, nullptr, (BYTE*)&v, &vs) == ERROR_SUCCESS) continue;
+        v = ++top;
+        RegSetValueExW(k, id.c_str(), 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+    }
+    RegCloseKey(k);
+}
+
+// Monitors a layout turns on, left to right (then top to bottom): the order new numbers are handed out in.
+static std::vector<std::wstring> IdsByPosition(const DisplayConfig& cfg) {
+    struct P {
+        LONG x, y;
+        std::wstring id;
+    };
+    std::vector<P> v;
+    for (size_t i = 0; i < cfg.paths.size() && i < cfg.monitorIds.size(); ++i) {
+        const auto& p = cfg.paths[i];
+        UINT32 mi = p.sourceInfo.modeInfoIdx;
+        if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE) || cfg.monitorIds[i].empty()) continue;
+        P e = {0, 0, cfg.monitorIds[i]};
+        if (mi < cfg.modes.size() && cfg.modes[mi].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+            e.x = cfg.modes[mi].sourceMode.position.x;
+            e.y = cfg.modes[mi].sourceMode.position.y;
+        }
+        v.push_back(e);
+    }
+    std::stable_sort(v.begin(), v.end(), [](const P& a, const P& b) { return a.x != b.x ? a.x < b.x : a.y < b.y; });
+    std::vector<std::wstring> out;
+    for (auto& e : v) out.push_back(e.id);
+    return out;
+}
+
+// Numbers the monitors on the desktop now (left to right), then the other connected ones.
+static void NumberCurrentMonitors() {
+    std::vector<std::wstring> ids;
+    DisplayConfig cur;
+    if (QueryConfig(QDC_ONLY_ACTIVE_PATHS, cur) == ERROR_SUCCESS) ids = IdsByPosition(cur);
+    for (auto& c : ConnectedMonitors()) ids.push_back(c.id);
+    NumberMonitors(ids);
+}
+
 static bool SwitchInput(HANDLE h, UINT32 code) {
     UINT32 cur = 0;
     if (ReadInput(h, cur) && cur == (code & 0xFF)) return true;  // re-selecting can blank some monitors
@@ -565,6 +635,7 @@ static bool CaptureCurrent(DisplayConfig& cfg, const DisplayConfig* old, std::ws
         err = L"QueryDisplayConfig failed (" + std::to_wstring(rc) + L")";
         return false;
     }
+    NumberMonitors(IdsByPosition(cfg));
     bool haveOld = old != nullptr;
     auto mons = OpenPhysicalMonitors();
     for (size_t i = 0; i < cfg.paths.size(); ++i) {
@@ -1008,6 +1079,7 @@ enum {
     IDC_EL_DELETE,
     IDC_EL_HKCLEAR,
     IDC_EL_HKENABLE,
+    IDC_EL_IDENTIFY,
 };
 static const UINT WM_SCAN_DONE = WM_APP + 10;
 
@@ -1041,6 +1113,11 @@ static DWORD WINAPI ScanThread(LPVOID p) {
     return 0;
 }
 
+struct HitBox {
+    RECT rc;
+    std::wstring id;
+};
+
 struct EditDlgState {
     bool done = false, ok = false, hotkeysOn = false;
     std::vector<LayoutEntry> e;
@@ -1050,55 +1127,357 @@ struct EditDlgState {
     ScanJob* job = nullptr;
     std::wstring curSig;
     int sel = -1;  // index into e, -1 = none
-    HFONT font = nullptr;
-    HWND dlg = nullptr, list = nullptr, desc = nullptr, rename = nullptr, update = nullptr, del = nullptr;
+    HFONT font = nullptr, bigFont = nullptr;
+    HWND dlg = nullptr, list = nullptr, picture = nullptr, note = nullptr, rename = nullptr, update = nullptr,
+         del = nullptr;
     HWND hotkey = nullptr, hkClear = nullptr, hkEnable = nullptr, inputsHdr = nullptr;
     std::vector<HWND> rowWnds, combos;
     int paneX = 0, paneW = 0, rowsTop = 0;
+    std::wstring selMon;        // monitor highlighted in the picture and the input rows
+    std::vector<HitBox> hits;   // where the picture drew each monitor, for clicks
 };
 
 static const int kInputRowH = 32;
+static const int kIdcCombo = 200;  // + input row index
 
-static std::wstring MonitorLabel(const DisplayConfig& cfg, const std::wstring& id, size_t n) {
+static std::wstring MonitorLabel(const DisplayConfig& cfg, const std::wstring& id) {
     if (!id.empty())
         for (auto& r : cfg.inputs)
             if (_wcsicmp(r.monitorId, id.c_str()) == 0 && r.name[0]) return r.name;
-    return L"Monitor " + std::to_wstring(n);
+    return L"Monitor";
 }
 
-// One line per monitor the layout turns on.
-static std::wstring DescribeProfileLong(const DisplayConfig& cfg) {
-    std::wstring out;
-    size_t n = 0;
+static std::wstring NumberText(const std::wstring& id) {
+    DWORD n = MonitorNumber(id);
+    return n ? std::to_wstring(n) : L"?";
+}
+
+// Input rows in monitor-number order, so they read the same in every layout.
+static void SortInputsByNumber(DisplayConfig& cfg) {
+    std::stable_sort(cfg.inputs.begin(), cfg.inputs.end(), [](const InputRec& a, const InputRec& b) {
+        DWORD na = MonitorNumber(a.monitorId), nb = MonitorNumber(b.monitorId);
+        return (na ? na : MAXDWORD) < (nb ? nb : MAXDWORD);
+    });
+}
+
+// ---- Arrangement picture: the selected layout drawn like Windows Display settings ----
+
+static const WCHAR* kPictureClass = L"MonitorProfilesArrangement";
+
+static void DrawMonitorBox(HDC dc, const EditDlgState* st, RECT r, const std::wstring& number,
+                           const std::vector<std::wstring>& lines, bool selected, bool off) {
+    COLORREF fill = GetSysColor(off ? COLOR_3DFACE : selected ? COLOR_HIGHLIGHT : COLOR_WINDOW);
+    COLORREF text = GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : off ? COLOR_GRAYTEXT : COLOR_WINDOWTEXT);
+    if (off && selected) {
+        fill = GetSysColor(COLOR_HIGHLIGHT);
+        text = GetSysColor(COLOR_HIGHLIGHTTEXT);
+    }
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(off && !selected ? PS_DOT : PS_SOLID, 1, GetSysColor(COLOR_WINDOWTEXT));
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+    Rectangle(dc, r.left, r.top, r.right, r.bottom);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    SetTextColor(dc, text);
+    TEXTMETRICW tm;
+    SelectObject(dc, st->font);
+    GetTextMetricsW(dc, &tm);
+    int lineH = tm.tmHeight;
+    SelectObject(dc, st->bigFont);
+    GetTextMetricsW(dc, &tm);
+    int bigH = number.empty() ? 0 : tm.tmHeight;
+
+    RECT t = r;
+    InflateRect(&t, -S(4), -S(2));
+    int avail = t.bottom - t.top;
+    size_t n = 0;  // detail lines that fit
+    while (n < lines.size() && bigH + (int)(n + 1) * lineH <= avail) ++n;
+    if (bigH > avail) bigH = 0;  // too small even for the number: draw what fits of the first line
+    int y = t.top + std::max(0, (avail - bigH - (int)n * lineH) / 2);
+    if (bigH) {
+        RECT nr = {t.left, y, t.right, y + bigH};
+        DrawTextW(dc, number.c_str(), -1, &nr, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+        y += bigH;
+    }
+    SelectObject(dc, st->font);
+    for (size_t i = 0; i < n; ++i, y += lineH) {
+        RECT lr = {t.left, y, t.right, y + lineH};
+        DrawTextW(dc, lines[i].c_str(), -1, &lr, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+}
+
+static void PaintPicture(EditDlgState* st, HDC dc, const RECT& rc) {
+    st->hits.clear();
+    FillRect(dc, &rc, GetSysColorBrush(COLOR_APPWORKSPACE));
+    FrameRect(dc, &rc, GetSysColorBrush(COLOR_3DSHADOW));
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, st->font);
+    const LayoutEntry* le = st->sel >= 0 ? &st->e[st->sel] : nullptr;
+    if (!le || !le->loaded) {
+        RECT t = rc;
+        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+        DrawTextW(dc, le ? L"Cannot read this layout file" : L"No saved layouts", -1, &t,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, oldFont);
+        return;
+    }
+    const DisplayConfig& cfg = le->cfg;
+    auto isConnected = [&](const std::wstring& id) {
+        for (auto& c : st->connected)
+            if (_wcsicmp(c.id.c_str(), id.c_str()) == 0) return true;
+        return false;
+    };
+    auto inputOf = [&](const std::wstring& id) -> UINT32 {
+        for (auto& r : cfg.inputs)
+            if (_wcsicmp(r.monitorId, id.c_str()) == 0) return r.code;
+        return 0;
+    };
+
+    struct Mon {
+        std::wstring id;
+        LONG x, y;
+        LONG w, h;
+        std::vector<std::wstring> lines;
+    };
+    std::vector<Mon> on;
     for (size_t i = 0; i < cfg.paths.size(); ++i) {
         const auto& p = cfg.paths[i];
-        if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
-        std::wstring line = MonitorLabel(cfg, i < cfg.monitorIds.size() ? cfg.monitorIds[i] : L"", ++n) + L":  ";
         UINT32 si = p.sourceInfo.modeInfoIdx, ti = p.targetInfo.modeInfoIdx;
-        bool primary = false;
-        if (si < cfg.modes.size() && cfg.modes[si].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
-            const auto& sm = cfg.modes[si].sourceMode;
-            WCHAR b[80];
-            swprintf(b, 80, L"%ux%u at %ld,%ld", sm.width, sm.height, sm.position.x, sm.position.y);
-            line += b;
-            primary = sm.position.x == 0 && sm.position.y == 0;
-        }
+        if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE) || si >= cfg.modes.size() ||
+            cfg.modes[si].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            continue;
+        const auto& sm = cfg.modes[si].sourceMode;
+        Mon m = {i < cfg.monitorIds.size() ? cfg.monitorIds[i] : L"", sm.position.x, sm.position.y,
+                 (LONG)sm.width, (LONG)sm.height, {}};
+        m.lines.push_back(MonitorLabel(cfg, m.id));
+        std::wstring res = std::to_wstring(sm.width) + L"x" + std::to_wstring(sm.height);
         if (ti < cfg.modes.size() && cfg.modes[ti].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
             const auto& vs = cfg.modes[ti].targetMode.targetVideoSignalInfo.vSyncFreq;
-            if (vs.Denominator)
-                line += L", " + std::to_wstring((vs.Numerator + vs.Denominator / 2) / vs.Denominator) + L" Hz";
+            if (vs.Denominator) res += L" @ " + std::to_wstring((vs.Numerator + vs.Denominator / 2) / vs.Denominator) + L" Hz";
         }
-        switch (p.targetInfo.rotation) {
-        case DISPLAYCONFIG_ROTATION_ROTATE90: line += L", rotated 90°"; break;
-        case DISPLAYCONFIG_ROTATION_ROTATE180: line += L", rotated 180°"; break;
-        case DISPLAYCONFIG_ROTATION_ROTATE270: line += L", rotated 270°"; break;
-        default: break;
-        }
-        if (primary) line += L", primary";
-        if (!out.empty()) out += L"\r\n";
-        out += line;
+        m.lines.push_back(res);
+        std::wstring extra;
+        auto add = [&](const WCHAR* s) { extra += (extra.empty() ? L"" : L", ") + std::wstring(s); };
+        if (sm.position.x == 0 && sm.position.y == 0) add(L"primary");
+        if (p.targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE90) add(L"rotated 90°");
+        if (p.targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE180) add(L"rotated 180°");
+        if (p.targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE270) add(L"rotated 270°");
+        for (auto& o : on)
+            if (o.x == m.x && o.y == m.y && o.w == m.w && o.h == m.h) add(L"duplicate");
+        if (!isConnected(m.id)) add(L"not connected");
+        if (!extra.empty()) m.lines.push_back(extra);
+        if (UINT32 c = inputOf(m.id)) m.lines.push_back(L"→ " + InputName(c));
+        on.push_back(m);
     }
-    return out.empty() ? L"(no monitors)" : out;
+    std::vector<const InputRec*> off;  // monitors this layout turns off
+    for (auto& r : cfg.inputs) {
+        bool inLayout = false;
+        for (auto& id : cfg.monitorIds)
+            if (_wcsicmp(id.c_str(), r.monitorId) == 0) inLayout = true;
+        if (!inLayout) off.push_back(&r);
+    }
+
+    const int pad = S(10), offH = S(38), stripH = off.empty() ? 0 : offH + S(8);
+    RECT area = {rc.left + pad, rc.top + pad, rc.right - pad, rc.bottom - pad - stripH};
+    if (!on.empty() && area.right > area.left && area.bottom > area.top) {
+        LONG x0 = on[0].x, y0 = on[0].y, x1 = on[0].x + on[0].w, y1 = on[0].y + on[0].h;
+        for (auto& m : on) {
+            x0 = std::min(x0, m.x);
+            y0 = std::min(y0, m.y);
+            x1 = std::max(x1, m.x + m.w);
+            y1 = std::max(y1, m.y + m.h);
+        }
+        double sc = std::min((double)(area.right - area.left) / std::max<LONG>(1, x1 - x0),
+                             (double)(area.bottom - area.top) / std::max<LONG>(1, y1 - y0));
+        int ox = area.left + (int)((area.right - area.left - (x1 - x0) * sc) / 2);
+        int oy = area.top + (int)((area.bottom - area.top - (y1 - y0) * sc) / 2);
+        const int gap = S(2), minSide = S(28), dupStep = S(6);
+        for (size_t i = 0; i < on.size(); ++i) {
+            const Mon& m = on[i];
+            RECT r = {ox + (int)((m.x - x0) * sc) + gap, oy + (int)((m.y - y0) * sc) + gap,
+                      ox + (int)((m.x - x0 + m.w) * sc) - gap, oy + (int)((m.y - y0 + m.h) * sc) - gap};
+            // Keep tiny monitors (next to a huge one) clickable and readable.
+            if (r.right - r.left < minSide) {
+                int c = (r.left + r.right) / 2;
+                r.left = c - minSide / 2;
+                r.right = c + minSide / 2;
+            }
+            if (r.bottom - r.top < minSide) {
+                int c = (r.top + r.bottom) / 2;
+                r.top = c - minSide / 2;
+                r.bottom = c + minSide / 2;
+            }
+            // Duplicates (clone mode) sit on the same spot: fan them out so each one shows.
+            int dup = 0;
+            for (size_t j = 0; j < i; ++j)
+                if (on[j].x == m.x && on[j].y == m.y && on[j].w == m.w && on[j].h == m.h) ++dup;
+            OffsetRect(&r, dup * dupStep, dup * dupStep);
+            DrawMonitorBox(dc, st, r, NumberText(m.id), m.lines, _wcsicmp(st->selMon.c_str(), m.id.c_str()) == 0,
+                           false);
+            st->hits.push_back({r, m.id});
+        }
+    }
+    int x = rc.left + pad;
+    const int offW = S(170);
+    for (const InputRec* r : off) {
+        if (x + offW > rc.right - pad) break;
+        RECT b = {x, rc.bottom - pad - offH, x + offW, rc.bottom - pad};
+        std::vector<std::wstring> lines = {NumberText(r->monitorId) + L"  " + r->name + L" - off"};
+        if (r->code) lines.push_back(L"→ " + InputName(r->code));
+        DrawMonitorBox(dc, st, b, L"", lines, _wcsicmp(st->selMon.c_str(), r->monitorId) == 0, true);
+        st->hits.push_back({b, r->monitorId});
+        x += offW + S(8);
+    }
+    SelectObject(dc, oldFont);
+}
+
+// Highlights monitor `id` in the picture and moves the focus to its input row.
+static void SelectMonitor(EditDlgState* st, const std::wstring& id) {
+    st->selMon = id;
+    InvalidateRect(st->picture, nullptr, FALSE);
+    if (st->sel < 0) return;
+    const auto& inputs = st->e[st->sel].cfg.inputs;
+    for (size_t i = 0; i < inputs.size() && i < st->combos.size(); ++i)
+        if (_wcsicmp(inputs[i].monitorId, id.c_str()) == 0) SetFocus(st->combos[i]);
+}
+
+static LRESULT CALLBACK PictureProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = (EditDlgState*)GetWindowLongPtrW(GetParent(h), GWLP_USERDATA);
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HDC mem = CreateCompatibleDC(dc);  // draw off-screen: no flicker
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        if (st) PaintPicture(st, mem, rc);
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        if (st) {
+            POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+            for (size_t i = st->hits.size(); i-- > 0;)  // topmost (drawn last) first
+                if (PtInRect(&st->hits[i].rc, pt)) {
+                    SelectMonitor(st, st->hits[i].id);
+                    break;
+                }
+        }
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// ---- Identify: show each screen's number on the screen itself for a few seconds ----
+
+static const WCHAR* kIdentifyClass = L"MonitorProfilesIdentify";
+
+struct IdentifyInfo {
+    std::wstring number, name;
+};
+
+static LRESULT CALLBACK IdentifyProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* info = (IdentifyInfo*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    switch (msg) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)lp)->lpCreateParams);
+        break;
+    case WM_TIMER:
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+        DestroyWindow(h);  // closes itself after a few seconds, or when clicked
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        FillRect(dc, &rc, GetSysColorBrush(COLOR_HIGHLIGHT));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, GetSysColor(COLOR_HIGHLIGHTTEXT));
+        if (info) {
+            HFONT big = CreateFontW(-(rc.bottom * 11 / 20), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                    CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            HFONT small = DialogFont();
+            RECT nr = {rc.left, rc.top, rc.right, rc.bottom * 3 / 4};
+            HGDIOBJ old = SelectObject(dc, big);
+            DrawTextW(dc, info->number.c_str(), -1, &nr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, small);
+            RECT tr = {rc.left + S(8), nr.bottom - S(6), rc.right - S(8), rc.bottom - S(6)};
+            DrawTextW(dc, info->name.c_str(), -1, &tr,
+                      DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(dc, old);
+            DeleteObject(big);
+            DeleteObject(small);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+        delete info;
+        break;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static BOOL CALLBACK IdentifyMonitorProc(HMONITOR hm, HDC, LPRECT, LPARAM lp) {
+    const auto* cur = (const DisplayConfig*)lp;
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return TRUE;
+    // Every monitor showing this part of the desktop (more than one in duplicate mode).
+    auto* info = new IdentifyInfo;
+    for (size_t i = 0; i < cur->paths.size() && i < cur->monitorIds.size(); ++i)
+        if (_wcsicmp(SourceGdiName(cur->paths[i]).c_str(), mi.szDevice) == 0) {
+            const WCHAR* sep = info->number.empty() ? L"" : L" / ";
+            info->number += sep + NumberText(cur->monitorIds[i]);
+            info->name += sep + MonitorFriendlyName(cur->paths[i]);
+        }
+    if (info->number.empty()) info->number = L"?";
+    const int size = S(200), margin = S(32);
+    HWND w = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kIdentifyClass, L"", WS_POPUP,
+                             mi.rcMonitor.left + margin, mi.rcMonitor.bottom - margin - size, size, size, nullptr,
+                             nullptr, GetModuleHandleW(nullptr), info);
+    if (!w) {
+        delete info;
+        return TRUE;
+    }
+    ShowWindow(w, SW_SHOWNOACTIVATE);
+    SetTimer(w, 1, 3000, nullptr);
+    return TRUE;
+}
+
+// Shows the stable number (and name) of every monitor on the desktop, on that monitor.
+static void IdentifyMonitors() {
+    WNDCLASSW wc = {};
+    if (!GetClassInfoW(GetModuleHandleW(nullptr), kIdentifyClass, &wc)) {
+        wc.lpfnWndProc = IdentifyProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = kIdentifyClass;
+        RegisterClassW(&wc);
+    }
+    for (int i = 0; i < 64; ++i) {  // pressed again while showing: start over
+        HWND w = FindWindowW(kIdentifyClass, nullptr);
+        if (!w) break;
+        DestroyWindow(w);
+    }
+    NumberCurrentMonitors();
+    DisplayConfig cur;
+    if (QueryConfig(QDC_ONLY_ACTIVE_PATHS, cur) != ERROR_SUCCESS) return;
+    EnumDisplayMonitors(nullptr, nullptr, IdentifyMonitorProc, (LPARAM)&cur);
 }
 
 static const MonitorScan* FindScan(const EditDlgState* st, const WCHAR* id) {
@@ -1117,7 +1496,7 @@ static std::wstring InputRowLabel(const EditDlgState* st, const DisplayConfig& c
             isConnected = true;
             active = c.active;
         }
-    std::wstring label = s ? s->name : r.name;
+    std::wstring label = NumberText(r.monitorId) + L"   " + (s ? s->name : std::wstring(r.name));
     if (!inLayout) label += L" - off in layout";
     if (!isConnected) label += L" (not connected)";
     else if (st->scanned && active && (!s || !s->current)) label += L" (no DDC/CI)";
@@ -1162,16 +1541,11 @@ static void ShowPane(EditDlgState* st) {
     st->combos.clear();
 
     LayoutEntry* le = st->sel >= 0 ? &st->e[st->sel] : nullptr;
-    std::wstring d;
-    if (!le)
-        d = L"(no saved layouts)";
-    else if (!le->loaded)
-        d = L"Cannot read this layout file. Update it with the current layout, or delete it.";
-    else {
-        d = DescribeProfileLong(le->cfg);
-        if (le->updated) d += L"\r\n(updated from the current layout; saved when you press OK)";
-    }
-    SetWindowTextW(st->desc, d.c_str());
+    const WCHAR* note = L"Click a monitor to pick its input below.";
+    if (le && !le->loaded) note = L"Update this layout with the current one, or delete it.";
+    else if (le && le->updated) note = L"Updated from the current layout; saved when you press OK.";
+    SetWindowTextW(st->note, le ? note : L"");
+    InvalidateRect(st->picture, nullptr, FALSE);
 
     bool hkOn = SendMessageW(st->hkEnable, BM_GETCHECK, 0, 0) == BST_CHECKED;
     EnableWindow(st->rename, le && le->loaded);
@@ -1193,7 +1567,7 @@ static void ShowPane(EditDlgState* st) {
         HWND l = AddControl(st->dlg, L"STATIC", InputRowLabel(st, le->cfg, r, s).c_str(),
                             SS_ENDELLIPSIS | SS_NOPREFIX, st->paneX, y + 4, 214, 20, 0, st->font);
         HWND c = AddControl(st->dlg, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, st->paneX + 220,
-                            y, st->paneW - 220, 240, 0, st->font);
+                            y, st->paneW - 220, 240, kIdcCombo + (int)i, st->font);
         FillInputCombo(c, r, s);
         SetWindowPos(l, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetWindowPos(c, l, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1259,6 +1633,7 @@ static void EditUpdate(EditDlgState* st) {
         return;
     }
     EnsureInputRecs(cfg, &st->scan, &st->connected);
+    SortInputsByNumber(cfg);
     le.cfg = cfg;
     le.loaded = le.dirty = le.updated = true;
     FillList(st);
@@ -1308,6 +1683,18 @@ static LRESULT CALLBACK EditDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     switch (msg) {
     case WM_COMMAND:
+        if (st && LOWORD(wp) >= kIdcCombo && st->sel >= 0) {
+            size_t i = LOWORD(wp) - kIdcCombo;
+            const auto& inputs = st->e[st->sel].cfg.inputs;
+            if (i < inputs.size() && HIWORD(wp) == CBN_SETFOCUS) {
+                st->selMon = inputs[i].monitorId;  // keep the picture in step with the focused row
+                InvalidateRect(st->picture, nullptr, FALSE);
+            } else if (HIWORD(wp) == CBN_SELCHANGE) {
+                StorePane(st);  // show the new target input in the picture right away
+                InvalidateRect(st->picture, nullptr, FALSE);
+            }
+            return 0;
+        }
         switch (LOWORD(wp)) {
         case IDC_EL_LIST:
             if (HIWORD(wp) == LBN_SELCHANGE) {
@@ -1320,6 +1707,7 @@ static LRESULT CALLBACK EditDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_EL_RENAME: EditRename(st); return 0;
         case IDC_EL_UPDATE: EditUpdate(st); return 0;
         case IDC_EL_DELETE: EditDelete(st); return 0;
+        case IDC_EL_IDENTIFY: IdentifyMonitors(); return 0;
         case IDC_EL_HKCLEAR:
             SendMessageW(st->hotkey, HKM_SETHOTKEY, 0, 0);
             SetFocus(st->hotkey);
@@ -1386,19 +1774,39 @@ static std::wstring EditLayouts(const std::vector<std::wstring>& profiles) {
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_HOTKEY_CLASS};
     InitCommonControlsEx(&icc);
     RegisterDialogClass(L"MonitorProfilesEdit", EditDlgProc);
+    WNDCLASSW pc = {};
+    if (!GetClassInfoW(GetModuleHandleW(nullptr), kPictureClass, &pc)) {
+        pc.style = CS_HREDRAW | CS_VREDRAW;
+        pc.lpfnWndProc = PictureProc;
+        pc.hInstance = GetModuleHandleW(nullptr);
+        pc.hCursor = LoadCursor(nullptr, IDC_HAND);
+        pc.lpszClassName = kPictureClass;
+        RegisterClassW(&pc);
+    }
 
     EditDlgState st;
     st.connected = ConnectedMonitors();  // fast (no DDC/CI); enough to size the window and name monitors
     DisplayConfig cur;
-    if (QueryConfig(QDC_ONLY_ACTIVE_PATHS, cur) == ERROR_SUCCESS) st.curSig = Signature(cur);
+    std::vector<std::wstring> numberIds;  // monitors on the desktop now first, left to right
+    if (QueryConfig(QDC_ONLY_ACTIVE_PATHS, cur) == ERROR_SUCCESS) {
+        st.curSig = Signature(cur);
+        numberIds = IdsByPosition(cur);
+    }
+    for (auto& c : st.connected) numberIds.push_back(c.id);
     for (size_t i = 0; i < profiles.size(); ++i) {
         LayoutEntry le;
         le.orig = le.name = profiles[i];
         le.loaded = LoadProfile(profiles[i], le.cfg);
-        if (le.loaded) EnsureInputRecs(le.cfg, nullptr, &st.connected);
+        if (le.loaded) {
+            EnsureInputRecs(le.cfg, nullptr, &st.connected);
+            for (auto& id : IdsByPosition(le.cfg)) numberIds.push_back(id);
+            for (auto& r : le.cfg.inputs) numberIds.push_back(r.monitorId);
+        }
         le.hotkey = GetProfileHotkey(profiles[i], i);
         st.e.push_back(le);
     }
+    NumberMonitors(numberIds);
+    for (auto& le : st.e) SortInputsByNumber(le.cfg);
 
     // Size for the biggest case: every monitor any layout knows, plus everything connected now
     // ("Update with current" can only bring in monitors from those).
@@ -1408,23 +1816,19 @@ static std::wstring EditLayouts(const std::vector<std::wstring>& profiles) {
             if (_wcsicmp(x.c_str(), id.c_str()) == 0) return;
         ids.push_back(id);
     };
-    size_t descLines = std::max<size_t>(1, st.connected.size());
     for (auto& c : st.connected) addId(c.id);
-    for (auto& le : st.e) {
-        size_t active = 0;
-        for (auto& p : le.cfg.paths)
-            if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) ++active;
-        descLines = std::max(descLines, active);
+    for (auto& le : st.e)
         for (auto& r : le.cfg.inputs) addId(r.monitorId);
-    }
     int rows = std::max<int>(1, (int)ids.size());
 
-    const int W = 680, listW = 200;
+    const int W = 720, listW = 200;
     st.paneX = 12 + listW + 12;
     st.paneW = W - 12 - st.paneX;
     int y = 12;
-    int descY = y, descH = (int)(descLines + 1) * 18 + 4;
-    y += descH + 8;
+    int picY = y, picH = 200;
+    y += picH + 4;
+    int noteY = y;
+    y += 20 + 6;
     int btnY = y;
     y += 26 + 14;
     int hkY = y;
@@ -1437,22 +1841,33 @@ static std::wstring EditLayouts(const std::vector<std::wstring>& profiles) {
     int H = bottomY + 28 + 12;
 
     st.font = DialogFont();
+    LOGFONTW lf = {};
+    GetObjectW(st.font, sizeof(lf), &lf);
+    lf.lfHeight = lf.lfHeight * 9 / 5;
+    lf.lfWeight = FW_SEMIBOLD;
+    st.bigFont = CreateFontIndirectW(&lf);
     st.dlg = CreateDialogWindow(L"MonitorProfilesEdit", L"Edit layouts", S(W), S(H), &st);
     st.list = AddControl(st.dlg, L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 12,
                          12, listW, paneBottom - 12, IDC_EL_LIST, st.font, WS_EX_CLIENTEDGE);
-    st.desc = AddControl(st.dlg, L"STATIC", L"", SS_NOPREFIX, st.paneX, descY, st.paneW, descH, 0, st.font);
+    st.picture = AddControl(st.dlg, kPictureClass, L"", 0, st.paneX, picY, st.paneW, picH, 0, st.font);
+    st.note = AddControl(st.dlg, L"STATIC", L"", SS_NOPREFIX | SS_ENDELLIPSIS, st.paneX, noteY, st.paneW, 20, 0,
+                         st.font);
     st.rename = AddControl(st.dlg, L"BUTTON", L"&Rename...", WS_TABSTOP, st.paneX, btnY, 96, 26, IDC_EL_RENAME,
                            st.font);
     st.update = AddControl(st.dlg, L"BUTTON", L"&Update with current", WS_TABSTOP, st.paneX + 102, btnY, 150, 26,
                            IDC_EL_UPDATE, st.font);
     st.del = AddControl(st.dlg, L"BUTTON", L"&Delete", WS_TABSTOP, st.paneX + 258, btnY, 80, 26, IDC_EL_DELETE,
                         st.font);
-    AddControl(st.dlg, L"STATIC", L"Hotkey:", 0, st.paneX, hkY + 3, 60, 20, 0, st.font);
-    st.hotkey = AddControl(st.dlg, HOTKEY_CLASSW, L"", WS_TABSTOP, st.paneX + 64, hkY, 150, 24, 0, st.font,
+    // Not tied to the selected layout: shows the numbers of the screens that are on right now.
+    AddControl(st.dlg, L"BUTTON", L"&Identify", WS_TABSTOP, st.paneX + st.paneW - 90, btnY, 90, 26, IDC_EL_IDENTIFY,
+               st.font);
+    // Label right-aligned so it sits against the box.
+    AddControl(st.dlg, L"STATIC", L"Hotkey:", SS_RIGHT, st.paneX, hkY + 3, 50, 20, 0, st.font);
+    st.hotkey = AddControl(st.dlg, HOTKEY_CLASSW, L"", WS_TABSTOP, st.paneX + 54, hkY, 150, 24, 0, st.font,
                            WS_EX_CLIENTEDGE);
     // Refuse bare keys and Shift-only combos; Windows would otherwise steal ordinary typing.
     SendMessageW(st.hotkey, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, MAKELPARAM(HOTKEYF_CONTROL | HOTKEYF_ALT, 0));
-    st.hkClear = AddControl(st.dlg, L"BUTTON", L"Clear", WS_TABSTOP, st.paneX + 220, hkY, 68, 24, IDC_EL_HKCLEAR,
+    st.hkClear = AddControl(st.dlg, L"BUTTON", L"Clear", WS_TABSTOP, st.paneX + 210, hkY, 68, 24, IDC_EL_HKCLEAR,
                             st.font);
     st.inputsHdr = AddControl(st.dlg, L"STATIC", L"", SS_NOPREFIX, st.paneX, hdrY, st.paneW, 20, 0, st.font);
     st.hkEnable = AddControl(st.dlg, L"BUTTON", L"Enable global &hotkeys", WS_TABSTOP | BS_AUTOCHECKBOX, 12,
@@ -1481,6 +1896,7 @@ static std::wstring EditLayouts(const std::vector<std::wstring>& profiles) {
     RunDialog(st.dlg, st.list, st.done);
     ReleaseScanJob(st.job);
     DeleteObject(st.font);
+    DeleteObject(st.bigFont);
     if (!st.ok) return L"";
     SetSetting(L"HotkeysEnabled", st.hotkeysOn ? 1 : 0);
     return CommitLayoutEdits(st.e);
@@ -1724,13 +2140,21 @@ static int RunCli(int argc, wchar_t** argv) {
         }
         return 0;
     } else if (cmd == L"--monitors" || cmd == L"-m") {
+        NumberCurrentMonitors();
         auto scan = ScanMonitors();
+        std::stable_sort(scan.begin(), scan.end(), [](const MonitorScan& a, const MonitorScan& b) {
+            DWORD na = MonitorNumber(a.id), nb = MonitorNumber(b.id);
+            return (na ? na : MAXDWORD) < (nb ? nb : MAXDWORD);
+        });
         wprintf(L"\n");
         if (!Ddc().ok) wprintf(L"DDC/CI (dxva2.dll) is not available on this system.\n");
         else if (scan.empty()) wprintf(L"No monitors found.\n");
-        for (size_t i = 0; i < scan.size(); ++i) {
-            const auto& m = scan[i];
-            wprintf(L"%zu  %ls\n", i + 1, m.name.c_str());
+        for (const auto& m : scan) {
+            DWORD n = MonitorNumber(m.id);
+            if (n)
+                wprintf(L"%-2lu %ls\n", n, m.name.c_str());
+            else
+                wprintf(L"-  %ls (cannot be told apart from another monitor; use the tray app)\n", m.name.c_str());
             if (!m.current) {
                 wprintf(L"     no DDC/CI reply (turn DDC/CI on in the monitor's menu)\n");
                 continue;
@@ -1744,7 +2168,8 @@ static int RunCli(int argc, wchar_t** argv) {
         }
         for (auto& c : ConnectedMonitors())
             if (!c.active)
-                wprintf(L"-  %ls\n     off in Windows: DDC/CI only reaches monitors on the desktop\n", c.name.c_str());
+                wprintf(L"%-2lu %ls\n     off in Windows: DDC/CI only reaches monitors on the desktop\n",
+                        MonitorNumber(c.id), c.name.c_str());
         return 0;
     } else if ((cmd == L"--input" || cmd == L"-i") && argc >= 4) {
         unsigned long idx = wcstoul(argv[2], nullptr, 10);
@@ -1752,13 +2177,17 @@ static int RunCli(int argc, wchar_t** argv) {
         if (c[0] == L'0' && (c[1] == L'x' || c[1] == L'X')) c += 2;
         wchar_t* end = nullptr;
         unsigned long code = wcstoul(c, &end, 16);
+        NumberCurrentMonitors();
         auto mons = OpenPhysicalMonitors();
+        const PhysMon* target = nullptr;
+        for (auto& m : mons)
+            if (idx && MonitorNumber(m.id) == idx) target = &m;
         if (!*c || *end || code == 0 || code > 0xFF)
             err = L"Input code must be a hex number from --monitors, e.g. 0x11";
-        else if (idx == 0 || idx > mons.size())
-            err = L"No monitor " + std::wstring(argv[2]) + L"; see --monitors";
-        else if (!SwitchInput(mons[idx - 1].handle, (UINT32)code))
-            err = mons[idx - 1].name + L" did not accept the input change (is DDC/CI on?)";
+        else if (!target)
+            err = L"No monitor " + std::wstring(argv[2]) + L" on the desktop now; see --monitors";
+        else if (!SwitchInput(target->handle, (UINT32)code))
+            err = target->name + L" did not accept the input change (is DDC/CI on?)";
         ClosePhysicalMonitors(mons);
         if (err.empty()) {
             wprintf(L"\nSwitched monitor %lu to %ls\n", idx, InputName((UINT32)code).c_str());
