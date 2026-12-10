@@ -391,19 +391,29 @@ struct MonitorScan {
 
 // Input lists seen earlier, per monitor (HKCU\Software\MonitorProfiles\InputLists, value = monitor id).
 // Windows only talks DDC/CI to monitors that are part of the desktop, so for one that is off right now
-// the dialog shows the list remembered from the last time it was on.
+// the dialog shows the list remembered from the last time it was on. An empty value means the monitor was
+// on and did not answer DDC/CI at all.
 static const WCHAR* kInputListsKey = L"Software\\MonitorProfiles\\InputLists";
 
-static void CacheInputList(const std::wstring& id, const std::vector<UINT32>& codes) {
-    if (id.empty() || codes.empty()) return;
+static void CacheInputList(const std::wstring& id, const std::vector<UINT32>& codes, bool noDdc = false) {
+    if (id.empty() || (codes.empty() && !noDdc)) return;
     std::vector<BYTE> b;
     for (UINT32 c : codes) b.push_back((BYTE)c);
     HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kInputListsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) ==
         ERROR_SUCCESS) {
-        RegSetValueExW(k, id.c_str(), 0, REG_BINARY, b.data(), (DWORD)b.size());
+        RegSetValueExW(k, id.c_str(), 0, REG_BINARY, b.empty() ? nullptr : b.data(), (DWORD)b.size());
         RegCloseKey(k);
     }
+}
+
+// The monitor was on at some point and did not answer DDC/CI then.
+static bool RememberedNoDdc(const std::wstring& id) {
+    DWORD sz = 0;
+    return !id.empty() &&
+           RegGetValueW(HKEY_CURRENT_USER, kInputListsKey, id.c_str(), RRF_RT_REG_BINARY, nullptr, nullptr, &sz) ==
+               ERROR_SUCCESS &&
+           sz == 0;
 }
 
 static std::vector<UINT32> CachedInputList(const std::wstring& id) {
@@ -426,7 +436,7 @@ static std::vector<MonitorScan> ScanMonitors() {
         s.name = m.name;
         ReadInput(m.handle, s.current);
         s.inputs = ReadInputList(m.handle);
-        CacheInputList(s.id, s.inputs);
+        CacheInputList(s.id, s.inputs, !s.current && s.inputs.empty());
         out.push_back(s);
     }
     ClosePhysicalMonitors(mons);
@@ -1082,7 +1092,8 @@ enum {
     IDC_EL_HKENABLE,
     IDC_EL_IDENTIFY,
 };
-static const UINT WM_SCAN_DONE = WM_APP + 10;
+static const UINT WM_SCAN_DONE = WM_APP + 10;  // wParam = ScanJob::gen
+static const UINT_PTR kDisplayChangeTimer = 1;
 
 struct LayoutEntry {
     std::wstring orig, name;  // file name when the dialog opened / name to save under
@@ -1099,6 +1110,7 @@ struct LayoutEntry {
 struct ScanJob {
     LONG refs = 2;
     HWND notify = nullptr;
+    int gen = 0;
     std::vector<MonitorScan> result;
 };
 
@@ -1109,7 +1121,7 @@ static void ReleaseScanJob(ScanJob* j) {
 static DWORD WINAPI ScanThread(LPVOID p) {
     auto* j = (ScanJob*)p;
     j->result = ScanMonitors();
-    PostMessageW(j->notify, WM_SCAN_DONE, 0, 0);  // fails harmlessly if the dialog is already closed
+    PostMessageW(j->notify, WM_SCAN_DONE, (WPARAM)j->gen, 0);  // fails harmlessly if the dialog is already closed
     ReleaseScanJob(j);
     return 0;
 }
@@ -1125,7 +1137,9 @@ struct EditDlgState {
     std::vector<ConnectedMonitor> connected;
     std::vector<MonitorScan> scan;
     bool scanned = false;
-    ScanJob* job = nullptr;
+    ScanJob* job = nullptr;  // the scan running now, or nullptr
+    int scanGen = 0;
+    bool rescan = false;     // displays changed during a scan: scan again when it ends
     std::wstring curSig;
     int sel = -1;  // index into e, -1 = none
     HFONT font = nullptr, bigFont = nullptr;
@@ -1133,7 +1147,7 @@ struct EditDlgState {
          del = nullptr;
     HWND hotkey = nullptr, hkClear = nullptr, hkEnable = nullptr, inputsHdr = nullptr;
     std::vector<HWND> rowWnds, combos;
-    int paneX = 0, paneW = 0, rowsTop = 0;
+    int paneX = 0, paneW = 0, rowsTop = 0, rowCap = 0;  // rowCap: input rows the window has room for
     std::wstring selMon;        // monitor highlighted in the picture and the input rows
     std::vector<HitBox> hits;   // where the picture drew each monitor, for clicks
 };
@@ -1562,11 +1576,30 @@ static void MonitorPresence(const EditDlgState* st, const WCHAR* id, bool& conne
         }
 }
 
-// On now, read over DDC/CI, and did not answer (a laptop panel, or DDC/CI off in the monitor's menu).
-static bool KnownNoDdc(const EditDlgState* st, const InputRec& r, const MonitorScan* s) {
+// A laptop's own screen: no input to switch, and no DDC/CI.
+static bool IsBuiltInPanel(const DisplayConfig& cfg, const WCHAR* id) {
+    for (size_t i = 0; i < cfg.paths.size() && i < cfg.monitorIds.size(); ++i) {
+        if (_wcsicmp(cfg.monitorIds[i].c_str(), id) != 0) continue;
+        switch (cfg.paths[i].targetInfo.outputTechnology) {
+        case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL:
+        case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS:
+        case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED:
+        case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+// Known not to answer DDC/CI (a laptop panel, or DDC/CI off in the monitor's menu): read just now if the
+// monitor is on, else remembered from when it was on, or a built-in panel.
+static bool KnownNoDdc(const EditDlgState* st, const DisplayConfig& cfg, const InputRec& r, const MonitorScan* s) {
     bool connected, active;
     MonitorPresence(st, r.monitorId, connected, active);
-    return connected && active && st->scanned && (!s || !s->current);
+    if (connected && active && st->scanned) return !s || !s->current;
+    return IsBuiltInPanel(cfg, r.monitorId) || RememberedNoDdc(r.monitorId);
 }
 
 static std::wstring InputRowLabel(const EditDlgState* st, const DisplayConfig& cfg, const InputRec& r,
@@ -1577,8 +1610,9 @@ static std::wstring InputRowLabel(const EditDlgState* st, const DisplayConfig& c
     MonitorPresence(st, r.monitorId, isConnected, active);
     std::wstring label = NumberText(r.monitorId) + L"   " + (s ? s->name : std::wstring(r.name));
     if (!inLayout) label += L" - off in layout";
-    if (!isConnected) label += L" (not connected)";
-    else if (KnownNoDdc(st, r, s)) label += L" (no DDC/CI)";
+    bool noDdc = KnownNoDdc(st, cfg, r, s);
+    if (!isConnected) label += noDdc ? L" (not connected, no DDC/CI)" : L" (not connected)";
+    else if (noDdc) label += L" (no DDC/CI)";
     return label;
 }
 
@@ -1648,7 +1682,7 @@ static void ShowPane(EditDlgState* st) {
                             SS_ENDELLIPSIS | SS_NOPREFIX, st->paneX, y + 4, 214, 20, 0, st->font);
         HWND c = AddControl(st->dlg, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, st->paneX + 220,
                             y, st->paneW - 220, 240, kIdcCombo + (int)i, st->font);
-        bool noDdc = KnownNoDdc(st, r, s);
+        bool noDdc = KnownNoDdc(st, le->cfg, r, s);
         FillInputCombo(c, r, s, noDdc);
         if (SendMessageW(c, CB_GETCOUNT, 0, 0) <= 1) EnableWindow(c, FALSE);  // only "Don't change"
         SetWindowPos(l, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1754,16 +1788,113 @@ static bool CheckHotkeys(EditDlgState* st) {
     return true;
 }
 
+// Every monitor any layout knows, plus everything connected now: one input row each at most.
+static int InputRowsNeeded(const EditDlgState* st) {
+    std::vector<std::wstring> ids;
+    auto addId = [&](const std::wstring& id) {
+        for (auto& x : ids)
+            if (_wcsicmp(x.c_str(), id.c_str()) == 0) return;
+        ids.push_back(id);
+    };
+    for (auto& c : st->connected) addId(c.id);
+    for (auto& le : st->e)
+        for (auto& r : le.cfg.inputs) addId(r.monitorId);
+    return std::max<int>(1, (int)ids.size());
+}
+
+// Makes the window taller (moving what is below the input rows down) when a new monitor needs a row.
+static void EnsureRowRoom(EditDlgState* st) {
+    int need = InputRowsNeeded(st);
+    if (need <= st->rowCap) return;
+    int dy = S((need - st->rowCap) * kInputRowH);
+    st->rowCap = need;
+    auto moveBy = [&](HWND c, bool grow) {
+        RECT r;
+        GetWindowRect(c, &r);
+        MapWindowPoints(nullptr, st->dlg, (POINT*)&r, 2);
+        if (grow)
+            SetWindowPos(c, nullptr, 0, 0, r.right - r.left, r.bottom - r.top + dy, SWP_NOMOVE | SWP_NOZORDER);
+        else
+            SetWindowPos(c, nullptr, r.left, r.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    };
+    moveBy(st->list, true);
+    moveBy(st->hkEnable, false);
+    moveBy(GetDlgItem(st->dlg, IDOK), false);
+    moveBy(GetDlgItem(st->dlg, IDCANCEL), false);
+    RECT w;
+    GetWindowRect(st->dlg, &w);
+    SetWindowPos(st->dlg, nullptr, 0, 0, w.right - w.left, w.bottom - w.top + dy, SWP_NOMOVE | SWP_NOZORDER);
+}
+
+// Reads every monitor over DDC/CI on a worker thread; WM_SCAN_DONE brings the result back.
+static void StartScan(EditDlgState* st) {
+    if (st->job) {  // one at a time: DDC/CI from two threads at once confuses monitors
+        st->rescan = true;
+        return;
+    }
+    st->scanned = false;
+    st->job = new ScanJob;
+    st->job->notify = st->dlg;
+    st->job->gen = ++st->scanGen;
+    HANDLE th = CreateThread(nullptr, 0, ScanThread, st->job, 0, nullptr);
+    if (th) {
+        CloseHandle(th);
+    } else {  // no thread: show what we have
+        delete st->job;
+        st->job = nullptr;
+        st->scanned = true;
+    }
+}
+
+// Displays were plugged in, unplugged, turned on or off, or rearranged while the dialog is open.
+static void OnDisplaysChanged(EditDlgState* st) {
+    StorePane(st);  // before the input rows change under the combo boxes
+    st->connected = ConnectedMonitors();
+    NumberCurrentMonitors();  // a monitor seen for the first time gets its number now
+    DisplayConfig cur;
+    st->curSig = QueryConfig(QDC_ONLY_ACTIVE_PATHS, cur) == ERROR_SUCCESS ? Signature(cur) : L"";
+    for (auto& le : st->e)
+        if (le.loaded) {
+            EnsureInputRecs(le.cfg, &st->scan, &st->connected);
+            SortInputsByNumber(le.cfg);
+        }
+    EnsureRowRoom(st);
+    FillList(st);
+    StartScan(st);
+    ShowPane(st);
+}
+
 static LRESULT CALLBACK EditDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = (EditDlgState*)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (msg == WM_SCAN_DONE && st) {
+        if (!st->job || (int)wp != st->job->gen) return 0;
         StorePane(st);
         st->scan = st->job->result;  // the thread is done with it
+        ReleaseScanJob(st->job);
+        st->job = nullptr;
         st->scanned = true;
+        if (st->rescan) {
+            st->rescan = false;
+            StartScan(st);
+        }
         ShowPane(st);
         return 0;
     }
     switch (msg) {
+    case WM_DEVICECHANGE:  // DBT_DEVNODES_CHANGED: e.g. a monitor plugged in that Windows did not turn on
+        if (wp != 0x0007) break;
+        [[fallthrough]];
+    case WM_DISPLAYCHANGE:
+        // These come in bursts while Windows settles; act once it is quiet.
+        if (st) SetTimer(h, kDisplayChangeTimer, 800, nullptr);
+        break;
+    case WM_TIMER:
+        if (st && wp == kDisplayChangeTimer) {
+            KillTimer(h, kDisplayChangeTimer);
+            OnDisplaysChanged(st);
+            return 0;
+        }
+        break;
     case WM_COMMAND:
         if (st && LOWORD(wp) >= kIdcCombo && st->sel >= 0) {
             size_t i = LOWORD(wp) - kIdcCombo;
@@ -1891,17 +2022,8 @@ static std::wstring EditLayouts(const std::vector<std::wstring>& profiles) {
     for (auto& le : st.e) SortInputsByNumber(le.cfg);
 
     // Size for the biggest case: every monitor any layout knows, plus everything connected now
-    // ("Update with current" can only bring in monitors from those).
-    std::vector<std::wstring> ids;
-    auto addId = [&](const std::wstring& id) {
-        for (auto& x : ids)
-            if (_wcsicmp(x.c_str(), id.c_str()) == 0) return;
-        ids.push_back(id);
-    };
-    for (auto& c : st.connected) addId(c.id);
-    for (auto& le : st.e)
-        for (auto& r : le.cfg.inputs) addId(r.monitorId);
-    int rows = std::max<int>(1, (int)ids.size());
+    // ("Update with current" can only bring in monitors from those). Grows if more are plugged in.
+    int rows = st.rowCap = InputRowsNeeded(&st);
 
     const int W = 720, listW = 200;
     st.paneX = 12 + listW + 12;
@@ -1964,19 +2086,11 @@ static std::wstring EditLayouts(const std::vector<std::wstring>& profiles) {
     ShowPane(&st);
 
     Ddc();  // load dxva2.dll here, so the worker thread only reads the function table
-    st.job = new ScanJob;
-    st.job->notify = st.dlg;
-    HANDLE th = CreateThread(nullptr, 0, ScanThread, st.job, 0, nullptr);
-    if (th) {
-        CloseHandle(th);
-    } else {
-        st.job->refs = 1;  // no thread: show what we have
-        st.scanned = true;
-        ShowPane(&st);
-    }
+    StartScan(&st);
+    if (st.scanned) ShowPane(&st);
 
     RunDialog(st.dlg, st.list, st.done);
-    ReleaseScanJob(st.job);
+    if (st.job) ReleaseScanJob(st.job);  // still scanning: the thread frees it
     DeleteObject(st.font);
     DeleteObject(st.bigFont);
     if (!st.ok) return L"";
