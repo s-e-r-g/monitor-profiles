@@ -1194,7 +1194,8 @@ static void SortInputsByNumber(DisplayConfig& cfg) {
 static const WCHAR* kPictureClass = L"MonitorProfilesArrangement";
 
 static void DrawMonitorBox(HDC dc, const EditDlgState* st, RECT r, const std::wstring& number,
-                           const std::vector<std::wstring>& lines, bool selected, bool off) {
+                           const std::vector<std::wstring>& lines, bool selected, bool off,
+                           const std::vector<int>& prio = {}) {
     COLORREF fill = GetSysColor(off ? COLOR_3DFACE : selected ? COLOR_HIGHLIGHT : COLOR_WINDOW);
     COLORREF text = GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : off ? COLOR_GRAYTEXT : COLOR_WINDOWTEXT);
     if (off && selected) {
@@ -1222,19 +1223,43 @@ static void DrawMonitorBox(HDC dc, const EditDlgState* st, RECT r, const std::ws
     RECT t = r;
     InflateRect(&t, -S(4), -S(2));
     int avail = t.bottom - t.top;
-    size_t n = 0;  // detail lines that fit
-    while (n < lines.size() && bigH + (int)(n + 1) * lineH <= avail) ++n;
-    if (bigH > avail) bigH = 0;  // too small even for the number: draw what fits of the first line
-    int y = t.top + std::max(0, (avail - bigH - (int)n * lineH) / 2);
-    if (bigH) {
-        RECT nr = {t.left, y, t.right, y + bigH};
-        DrawTextW(dc, number.c_str(), -1, &nr, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
-        y += bigH;
+    std::vector<std::wstring> rows = lines;
+    // The number goes in the top-left corner; a box too short for it gets "1  Name" instead.
+    int numW = 0;
+    if (bigH && bigH > avail && !rows.empty()) {
+        rows[0] = number + L"  " + rows[0];
+        bigH = 0;
     }
+    if (bigH) {
+        SIZE sz;
+        if (GetTextExtentPoint32W(dc, number.c_str(), (int)number.size(), &sz)) numW = sz.cx;
+        RECT nr = {t.left + S(2), t.top, t.right, t.top + bigH};
+        DrawTextW(dc, number.c_str(), -1, &nr, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    // Too many lines: keep the most important (lowest prio; default: in order), shown in their order.
+    size_t n = std::min(rows.size(), (size_t)std::max(1, avail / std::max(1, lineH)));
+    std::vector<size_t> order(rows.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return (a < prio.size() ? prio[a] : (int)a) < (b < prio.size() ? prio[b] : (int)b);
+    });
+    order.resize(n);
+    std::sort(order.begin(), order.end());
+
+    // Lines are centred in the whole box; those level with the number keep clear of it on both sides.
+    int y = t.top + std::max(0, (avail - (int)n * lineH) / 2);
     SelectObject(dc, st->font);
-    for (size_t i = 0; i < n; ++i, y += lineH) {
+    for (size_t i : order) {
         RECT lr = {t.left, y, t.right, y + lineH};
-        DrawTextW(dc, lines[i].c_str(), -1, &lr, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (numW && y < t.top + bigH) InflateRect(&lr, -(numW + S(6)), 0);
+        std::wstring s = rows[i];
+        SIZE sz;
+        size_t code = s.rfind(L" (0x");  // too wide: drop the "(0x0F)" before cutting the text short
+        if (code != std::wstring::npos && GetTextExtentPoint32W(dc, s.c_str(), (int)s.size(), &sz) &&
+            sz.cx > lr.right - lr.left)
+            s.erase(code);
+        DrawTextW(dc, s.c_str(), -1, &lr, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        y += lineH;
     }
 }
 
@@ -1270,26 +1295,31 @@ static void PaintPicture(EditDlgState* st, HDC dc, const RECT& rc) {
         LONG x, y;
         LONG w, h;
         std::vector<std::wstring> lines;
+        std::vector<int> prio;  // which lines to keep when the box is small: lower first
     };
     std::vector<Mon> on;
     for (size_t i = 0; i < cfg.paths.size(); ++i) {
         const auto& p = cfg.paths[i];
-        UINT32 si = p.sourceInfo.modeInfoIdx, ti = p.targetInfo.modeInfoIdx;
+        UINT32 si = p.sourceInfo.modeInfoIdx;
         if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE) || si >= cfg.modes.size() ||
             cfg.modes[si].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
             continue;
         const auto& sm = cfg.modes[si].sourceMode;
         Mon m = {i < cfg.monitorIds.size() ? cfg.monitorIds[i] : L"", sm.position.x, sm.position.y,
-                 (LONG)sm.width, (LONG)sm.height, {}};
-        m.lines.push_back(MonitorLabel(cfg, m.id));
-        m.lines.push_back(ModeText(cfg, p));
+                 (LONG)sm.width, (LONG)sm.height, {}, {}};
+        auto line = [&](const std::wstring& s, int pr) {
+            m.lines.push_back(s);
+            m.prio.push_back(pr);
+        };
+        line(MonitorLabel(cfg, m.id), 0);
+        line(ModeText(cfg, p), 3);
         std::wstring extra = PathFlagsText(cfg, p);
         auto add = [&](const WCHAR* s) { extra += (extra.empty() ? L"" : L", ") + std::wstring(s); };
         for (auto& o : on)
             if (o.x == m.x && o.y == m.y && o.w == m.w && o.h == m.h) add(L"duplicate");
         if (!isConnected(m.id)) add(L"not connected");
-        if (!extra.empty()) m.lines.push_back(extra);
-        if (UINT32 c = inputOf(m.id)) m.lines.push_back(L"→ " + InputName(c));
+        if (!extra.empty()) line(extra, 2);
+        if (UINT32 c = inputOf(m.id)) line(L"→ " + InputName(c), 1);
         on.push_back(m);
     }
     std::vector<const InputRec*> off;  // monitors this layout turns off
@@ -1336,7 +1366,7 @@ static void PaintPicture(EditDlgState* st, HDC dc, const RECT& rc) {
                 if (on[j].x == m.x && on[j].y == m.y && on[j].w == m.w && on[j].h == m.h) ++dup;
             OffsetRect(&r, dup * dupStep, dup * dupStep);
             DrawMonitorBox(dc, st, r, NumberText(m.id), m.lines, _wcsicmp(st->selMon.c_str(), m.id.c_str()) == 0,
-                           false);
+                           false, m.prio);
             st->hits.push_back({r, m.id});
         }
     }
@@ -1896,7 +1926,7 @@ static std::wstring EditLayouts(const std::vector<std::wstring>& profiles) {
     LOGFONTW lf = {};
     GetObjectW(st.font, sizeof(lf), &lf);
     lf.lfHeight = lf.lfHeight * 9 / 5;
-    lf.lfWeight = FW_SEMIBOLD;
+    lf.lfWeight = FW_BOLD;
     st.bigFont = CreateFontIndirectW(&lf);
     st.dlg = CreateDialogWindow(L"MonitorProfilesEdit", L"Edit layouts", S(W), S(H), &st);
     st.list = AddControl(st.dlg, L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 12,
