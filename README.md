@@ -22,10 +22,12 @@ Options                                             >
 -----------------------------------------------------
 ✓ Desk     (2560x1440 + 1920x1080)        Ctrl+Alt+1
   Laptop   (1920x1200)                    Ctrl+Alt+2
-  TV       (3840x2160)                    Ctrl+Alt+3
+  TV       (LG TV not connected)          Ctrl+Alt+3
 -----------------------------------------------------
 Exit
 ```
+
+A layout that needs a monitor that isn't connected right now is greyed out, with the missing monitor named; its hotkey shows the same reason instead of switching.
 
 **Options** submenu:
 

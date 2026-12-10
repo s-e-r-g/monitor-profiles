@@ -745,6 +745,33 @@ static void RemapAdapters(DisplayConfig& saved) {
     for (auto& m : saved.modes) remap(m.adapterId);
 }
 
+// Names of the monitors a layout turns on that are not connected now: while there are any, Windows
+// rejects the layout. Monitors the layout only turns off, or only switches inputs on, do not count.
+static std::vector<std::wstring> MissingMonitors(const DisplayConfig& cfg,
+                                                 const std::vector<ConnectedMonitor>& connected) {
+    std::vector<std::wstring> out;
+    for (size_t i = 0; i < cfg.paths.size() && i < cfg.monitorIds.size(); ++i) {
+        const std::wstring& id = cfg.monitorIds[i];
+        if (!(cfg.paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) || id.empty()) continue;
+        bool there = false;
+        for (auto& c : connected)
+            if (_wcsicmp(c.id.c_str(), id.c_str()) == 0) there = true;
+        if (there) continue;
+        std::wstring name = L"Monitor";
+        for (auto& r : cfg.inputs)
+            if (_wcsicmp(r.monitorId, id.c_str()) == 0 && r.name[0]) name = r.name;
+        if (std::find(out.begin(), out.end(), name) == out.end()) out.push_back(name);
+    }
+    return out;
+}
+
+// "Display not connected", "DELL U2312HM, Display not connected"; "" when nothing is missing.
+static std::wstring MissingText(const std::vector<std::wstring>& names) {
+    std::wstring t;
+    for (auto& n : names) t += (t.empty() ? L"" : L", ") + n;
+    return t.empty() ? t : t + L" not connected";
+}
+
 static bool ApplyProfile(const std::wstring& name, std::wstring& err) {
     DisplayConfig cfg;
     if (!LoadProfile(name, cfg)) {
@@ -1655,10 +1682,12 @@ static void ShowPane(EditDlgState* st) {
     st->combos.clear();
 
     LayoutEntry* le = st->sel >= 0 ? &st->e[st->sel] : nullptr;
-    const WCHAR* note = L"Click a monitor to pick its input below.";
+    std::wstring note = L"Click a monitor to pick its input below.";
+    std::wstring missing = le && le->loaded ? MissingText(MissingMonitors(le->cfg, st->connected)) : L"";
     if (le && !le->loaded) note = L"Update this layout with the current one, or delete it.";
     else if (le && le->updated) note = L"Updated from the current layout; saved when you press OK.";
-    SetWindowTextW(st->note, le ? note : L"");
+    else if (!missing.empty()) note = L"Cannot be applied now: " + missing + L".";
+    SetWindowTextW(st->note, le ? note.c_str() : L"");
     InvalidateRect(st->picture, nullptr, FALSE);
 
     bool hkOn = SendMessageW(st->hkEnable, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -2151,6 +2180,14 @@ static void RefreshProfilesAndHotkeys() {
 
 static void DoApply(size_t idx) {
     if (idx >= g_profiles.size()) return;
+    DisplayConfig pc;  // a hotkey for a layout greyed out in the menu: say why instead of trying
+    if (LoadProfile(g_profiles[idx], pc)) {
+        std::wstring missing = MissingText(MissingMonitors(pc, ConnectedMonitors()));
+        if (!missing.empty()) {
+            Notify(L"Cannot apply \"" + g_profiles[idx] + L"\"", missing + L".", true);
+            return;
+        }
+    }
     std::wstring err;  // success is visible on screen; only report failures
     if (!ApplyProfile(g_profiles[idx], err))
         Notify(L"Could not apply \"" + g_profiles[idx] + L"\"", err, true);
@@ -2208,17 +2245,21 @@ static void ShowMenuImpl() {
     if (g_profiles.empty()) {
         AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"(no saved layouts yet)");
     }
+    auto connected = ConnectedMonitors();
     for (size_t i = 0; i < g_profiles.size(); ++i) {
         DisplayConfig pc;
         std::wstring label = g_profiles[i];
-        bool current = false;
+        bool current = false, usable = true;
         if (LoadProfile(g_profiles[i], pc)) {
             current = !curSig.empty() && Signature(pc) == curSig;
-            std::wstring d = DescribeProfile(pc);
+            std::wstring missing = MissingText(MissingMonitors(pc, connected));
+            usable = missing.empty();
+            std::wstring d = usable ? DescribeProfile(pc) : missing;
             if (!d.empty()) label += L"   (" + d + L")";
         }
         if (g_hotkeys[i]) label += L"\t" + HotkeyText(g_hotkeys[i]) + (g_hotkeyOk[i] ? L"" : L" (in use)");
-        AppendMenuW(m, MF_STRING | (current ? MF_CHECKED : 0), ID_APPLY_BASE + i, label.c_str());
+        AppendMenuW(m, MF_STRING | (current ? MF_CHECKED : 0) | (usable ? 0 : MF_GRAYED), ID_APPLY_BASE + i,
+                    label.c_str());
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
