@@ -1,0 +1,48 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mingw:
+    name: MinGW + installer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in dev container image
+        run: |
+          docker build -t monitor-profiles-build .devcontainer
+          docker run --rm -v "$PWD:/src" monitor-profiles-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MonitorProfiles
+          path: |
+            MonitorProfiles.exe
+            out/*.exe
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --title "Monitor Profiles ${GITHUB_REF_NAME#v}" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" MonitorProfiles.exe out/*.exe --clobber
+
+  msvc:
+    name: MSVC compile check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile
+        shell: cmd
+        run: |
+          rc /nologo /fo app.res app.rc
+          cl /nologo /O2 /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE main.cpp app.res /Fe:MonitorProfiles.exe /link /SUBSYSTEM:WINDOWS user32.lib shell32.lib gdi32.lib advapi32.lib comctl32.lib

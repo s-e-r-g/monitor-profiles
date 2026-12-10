@@ -1,0 +1,10 @@
+{
+  "name": "monitor-profiles (MinGW + NSIS)",
+  "build": { "dockerfile": "Dockerfile" },
+  "workspaceFolder": "/src",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/src,type=bind",
+  "postCreateCommand": "git config --global --add safe.directory /src",
+  "customizations": {
+    "vscode": { "extensions": ["ms-vscode.cpptools"] }
+  }
+}

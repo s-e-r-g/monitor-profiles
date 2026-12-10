@@ -2,6 +2,6 @@
 # Cross-compile on Linux with MinGW-w64
 x86_64-w64-mingw32-windres app.rc -O coff -o app.res
 x86_64-w64-mingw32-g++ -O2 -std=c++17 -municode -mwindows -static -s main.cpp app.res \
-  -o MonitorProfiles.exe -luser32 -lshell32 -lgdi32 -ladvapi32
+  -o MonitorProfiles.exe -luser32 -lshell32 -lgdi32 -ladvapi32 -lcomctl32
 # Installer (needs NSIS: apt install nsis, or makensis.exe on Windows)
 mkdir -p out && makensis -V2 installer.nsi

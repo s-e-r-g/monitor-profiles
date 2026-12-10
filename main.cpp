@@ -13,8 +13,8 @@
 //   MonitorProfiles.exe --apply NAME    apply layout NAME and exit
 //   MonitorProfiles.exe --list          list saved layouts
 //
-// Optional hotkeys (off by default; enable in the tray menu):
-// Ctrl+Alt+1..9 apply profiles 1..9 (menu order).
+// Optional global hotkeys (off by default; set up in tray menu > Options > Hotkeys...).
+// Until customised, Ctrl+Alt+1..9 apply profiles 1..9 (menu order).
 
 #ifndef UNICODE
 #define UNICODE
@@ -26,6 +26,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <commctrl.h>
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
@@ -327,6 +328,79 @@ static void SetSetting(const WCHAR* name, DWORD v) {
 
 static bool HotkeysEnabled() { return GetSetting(L"HotkeysEnabled", 0) != 0; }  // off by default
 
+// Per-profile hotkeys live in HKCU\Software\MonitorProfiles\Hotkeys, value name = profile name.
+// Value format is the hotkey control's: LOBYTE = virtual key, HIBYTE = HOTKEYF_* flags; 0 = none.
+// Until the user saves the hotkey dialog once, profiles 1..9 default to Ctrl+Alt+1..9.
+static const WCHAR* kHotkeysKey = L"Software\\MonitorProfiles\\Hotkeys";
+
+static bool ReadProfileHotkey(const std::wstring& name, WORD& hk) {
+    DWORD v = 0, sz = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, kHotkeysKey, name.c_str(), RRF_RT_REG_DWORD, nullptr, &v, &sz) != ERROR_SUCCESS)
+        return false;
+    hk = (WORD)v;
+    return true;
+}
+
+static WORD GetProfileHotkey(const std::wstring& name, size_t index) {
+    WORD hk = 0;
+    if (ReadProfileHotkey(name, hk)) return hk;
+    if (!GetSetting(L"HotkeysConfigured", 0) && index < 9)
+        return MAKEWORD('1' + index, HOTKEYF_CONTROL | HOTKEYF_ALT);
+    return 0;
+}
+
+static void SetProfileHotkey(const std::wstring& name, WORD hk) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kHotkeysKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) ==
+        ERROR_SUCCESS) {
+        DWORD v = hk;
+        RegSetValueExW(k, name.c_str(), 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+        RegCloseKey(k);
+    }
+}
+
+static void DeleteProfileHotkey(const std::wstring& name) {
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kHotkeysKey, name.c_str());
+}
+
+static void RenameProfileHotkey(const std::wstring& from, const std::wstring& to) {
+    WORD hk;
+    if (!ReadProfileHotkey(from, hk)) return;
+    SetProfileHotkey(to, hk);
+    DeleteProfileHotkey(from);
+}
+
+static UINT HotkeyModifiers(WORD hk) {
+    BYTE f = HIBYTE(hk);
+    UINT m = 0;
+    if (f & HOTKEYF_CONTROL) m |= MOD_CONTROL;
+    if (f & HOTKEYF_ALT) m |= MOD_ALT;
+    if (f & HOTKEYF_SHIFT) m |= MOD_SHIFT;
+    return m;
+}
+
+static std::wstring HotkeyText(WORD hk) {
+    if (!hk) return L"";
+    BYTE vk = LOBYTE(hk), f = HIBYTE(hk);
+    std::wstring s;
+    if (f & HOTKEYF_CONTROL) s += L"Ctrl+";
+    if (f & HOTKEYF_ALT) s += L"Alt+";
+    if (f & HOTKEYF_SHIFT) s += L"Shift+";
+    if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) {
+        s += (WCHAR)vk;
+    } else if (vk >= VK_F1 && vk <= VK_F24) {
+        s += L"F" + std::to_wstring(vk - VK_F1 + 1);
+    } else if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        s += L"Num " + std::to_wstring(vk - VK_NUMPAD0);
+    } else {
+        LONG lp = (LONG)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16;
+        if (f & HOTKEYF_EXT) lp |= 1 << 24;
+        WCHAR b[64];
+        s += GetKeyNameTextW(lp, b, 64) > 0 ? b : L"?";
+    }
+    return s;
+}
+
 // ---------------------------------------------------------------------------
 // Autostart
 // ---------------------------------------------------------------------------
@@ -391,67 +465,202 @@ static LRESULT CALLBACK InputProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-static bool PromptText(const WCHAR* title, const WCHAR* label, std::wstring& value) {
-    static bool registered = false;
-    HINSTANCE hi = GetModuleHandleW(nullptr);
-    if (!registered) {
-        WNDCLASSW wc = {};
-        wc.lpfnWndProc = InputProc;
-        wc.hInstance = hi;
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.lpszClassName = L"MonitorProfilesInput";
-        wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
-        RegisterClassW(&wc);
-        registered = true;
-    }
-    UINT dpi = 96;
-    HDC sdc = GetDC(nullptr);
-    dpi = GetDeviceCaps(sdc, LOGPIXELSY);
-    ReleaseDC(nullptr, sdc);
-    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
+// Shared helpers for the small hand-built dialogs below.
+static int Dpi() {
+    HDC dc = GetDC(nullptr);
+    int dpi = GetDeviceCaps(dc, LOGPIXELSY);
+    ReleaseDC(nullptr, dc);
+    return dpi;
+}
 
+static int S(int v) {
+    static int dpi = Dpi();
+    return MulDiv(v, dpi, 96);
+}
+
+static HFONT DialogFont() {
     NONCLIENTMETRICSW ncm = {sizeof(ncm)};
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
-    HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
+    return CreateFontIndirectW(&ncm.lfMessageFont);
+}
 
-    RECT rc = {0, 0, S(340), S(120)};
+static void RegisterDialogClass(const WCHAR* name, WNDPROC proc) {
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    WNDCLASSW wc = {};
+    if (GetClassInfoW(hi, name, &wc)) return;
+    wc.lpfnWndProc = proc;
+    wc.hInstance = hi;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = name;
+    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
+    RegisterClassW(&wc);
+}
+
+// Creates a top-most dialog window with the given client size, centred on the monitor under the cursor.
+static HWND CreateDialogWindow(const WCHAR* cls, const WCHAR* title, int clientW, int clientH, void* state) {
+    RECT rc = {0, 0, clientW, clientH};
     AdjustWindowRectEx(&rc, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME | WS_EX_TOPMOST);
-    int w = rc.right - rc.left, hgt = rc.bottom - rc.top;
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
     POINT pt;
     GetCursorPos(&pt);
-    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {sizeof(mi)};
-    GetMonitorInfoW(mon, &mi);
-    int x = (mi.rcWork.left + mi.rcWork.right - w) / 2, y = (mi.rcWork.top + mi.rcWork.bottom - hgt) / 2;
+    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
+    int x = (mi.rcWork.left + mi.rcWork.right - w) / 2, y = std::max<int>(mi.rcWork.top, (mi.rcWork.top + mi.rcWork.bottom - h) / 2);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, cls, title, WS_CAPTION | WS_SYSMENU, x, y, w, h,
+                               nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)state);
+    return dlg;
+}
 
-    InputState st;
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"MonitorProfilesInput", title,
-                               WS_CAPTION | WS_SYSMENU | WS_VISIBLE, x, y, w, hgt, nullptr, nullptr, hi, nullptr);
-    SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
-    HWND lbl = CreateWindowW(L"STATIC", label, WS_CHILD | WS_VISIBLE, S(12), S(12), S(316), S(20), dlg, nullptr, hi, nullptr);
-    st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", value.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                              S(12), S(36), S(316), S(26), dlg, nullptr, hi, nullptr);
-    HWND ok = CreateWindowW(L"BUTTON", L"Save", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, S(156), S(78),
-                            S(84), S(28), dlg, (HMENU)IDOK, hi, nullptr);
-    HWND cancel = CreateWindowW(L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP, S(244), S(78), S(84), S(28),
-                                dlg, (HMENU)IDCANCEL, hi, nullptr);
-    for (HWND c : {lbl, st.edit, ok, cancel}) SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
-    SendMessageW(st.edit, EM_SETLIMITTEXT, 100, 0);
-    SendMessageW(st.edit, EM_SETSEL, 0, -1);
+static HWND AddControl(HWND dlg, const WCHAR* cls, const WCHAR* text, DWORD style, int x, int y, int w, int h,
+                       int id, HFONT font, DWORD exStyle = 0) {
+    HWND c = CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), dlg,
+                             (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+    return c;
+}
+
+static void RunDialog(HWND dlg, HWND focus, const bool& done) {
+    ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
-    SetFocus(st.edit);
-
+    if (focus) SetFocus(focus);
     MSG m;
-    while (!st.done && GetMessageW(&m, nullptr, 0, 0)) {
+    while (!done && GetMessageW(&m, nullptr, 0, 0)) {
         if (!IsDialogMessageW(dlg, &m)) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
     }
+}
+
+static bool PromptText(const WCHAR* title, const WCHAR* label, std::wstring& value) {
+    RegisterDialogClass(L"MonitorProfilesInput", InputProc);
+    HFONT font = DialogFont();
+    InputState st;
+    HWND dlg = CreateDialogWindow(L"MonitorProfilesInput", title, S(340), S(120), &st);
+    AddControl(dlg, L"STATIC", label, 0, 12, 12, 316, 20, 0, font);
+    st.edit = AddControl(dlg, L"EDIT", value.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 12, 36, 316, 26, 0, font,
+                         WS_EX_CLIENTEDGE);
+    AddControl(dlg, L"BUTTON", L"Save", WS_TABSTOP | BS_DEFPUSHBUTTON, 156, 78, 84, 28, IDOK, font);
+    AddControl(dlg, L"BUTTON", L"Cancel", WS_TABSTOP, 244, 78, 84, 28, IDCANCEL, font);
+    SendMessageW(st.edit, EM_SETLIMITTEXT, 100, 0);
+    SendMessageW(st.edit, EM_SETSEL, 0, -1);
+    RunDialog(dlg, st.edit, st.done);
     DeleteObject(font);
     if (st.ok) value = st.result;
     return st.ok;
+}
+
+// ---------------------------------------------------------------------------
+// Hotkey setup dialog
+// ---------------------------------------------------------------------------
+
+enum { IDC_HK_ENABLE = 100, IDC_HK_CLEAR_BASE = 200 };
+
+struct HotkeyDlgState {
+    bool done = false;
+    bool ok = false;
+    bool enabled = false;
+    HWND enable = nullptr;
+    std::vector<HWND> keys, clears;
+    std::vector<WORD> result;
+};
+
+static void UpdateHotkeyDlgEnabled(HotkeyDlgState* st) {
+    BOOL on = SendMessageW(st->enable, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    for (HWND k : st->keys) EnableWindow(k, on);
+    for (HWND c : st->clears) EnableWindow(c, on);
+}
+
+static LRESULT CALLBACK HotkeyDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = (HotkeyDlgState*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    switch (msg) {
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == IDOK) {
+            st->enabled = SendMessageW(st->enable, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            st->result.clear();
+            for (HWND k : st->keys) st->result.push_back((WORD)SendMessageW(k, HKM_GETHOTKEY, 0, 0));
+            for (size_t i = 0; i < st->result.size(); ++i)
+                for (size_t j = i + 1; j < st->result.size(); ++j)
+                    if (st->result[i] && st->result[i] == st->result[j]) {
+                        MessageBoxW(h, (HotkeyText(st->result[i]) + L" is assigned to more than one layout.").c_str(),
+                                    L"Hotkeys", MB_OK | MB_ICONWARNING);
+                        SetFocus(st->keys[j]);
+                        return 0;
+                    }
+            st->ok = true;
+        }
+        if (id == IDOK || id == IDCANCEL) {
+            st->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        if (id == IDC_HK_ENABLE) {
+            UpdateHotkeyDlgEnabled(st);
+            return 0;
+        }
+        size_t i = (size_t)(id - IDC_HK_CLEAR_BASE);
+        if (id >= IDC_HK_CLEAR_BASE && i < st->keys.size()) {
+            SendMessageW(st->keys[i], HKM_SETHOTKEY, 0, 0);
+            SetFocus(st->keys[i]);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        st->done = true;
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// Shows the hotkey dialog for `profiles` (current hotkeys in `keys`). On OK, writes the new settings.
+static bool SetupHotkeys(const std::vector<std::wstring>& profiles, const std::vector<WORD>& keys) {
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_HOTKEY_CLASS};
+    InitCommonControlsEx(&icc);
+    RegisterDialogClass(L"MonitorProfilesHotkeys", HotkeyDlgProc);
+    HFONT font = DialogFont();
+
+    const int rowH = 32, top = 72;
+    int rows = std::max<int>(1, (int)profiles.size());
+    int listBottom = top + rows * rowH;
+    HotkeyDlgState st;
+    HWND dlg = CreateDialogWindow(L"MonitorProfilesHotkeys", L"Hotkeys", S(420), S(listBottom + 48), &st);
+
+    st.enable = AddControl(dlg, L"BUTTON", L"&Enable global hotkeys", WS_TABSTOP | BS_AUTOCHECKBOX, 12, 12, 396, 22,
+                           IDC_HK_ENABLE, font);
+    SendMessageW(st.enable, BM_SETCHECK, HotkeysEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+    AddControl(dlg, L"STATIC", L"Click a box and press a key combination with Ctrl and/or Alt.", 0, 12, 40, 396, 20,
+               0, font);
+
+    if (profiles.empty())
+        AddControl(dlg, L"STATIC", L"(no saved layouts yet)", 0, 12, top + 4, 396, 20, 0, font);
+    for (size_t i = 0; i < profiles.size(); ++i) {
+        int y = top + (int)i * rowH;
+        AddControl(dlg, L"STATIC", profiles[i].c_str(), SS_ENDELLIPSIS | SS_NOPREFIX, 12, y + 3, 186, 20, 0, font);
+        HWND k = AddControl(dlg, HOTKEY_CLASSW, L"", WS_TABSTOP, 204, y, 130, 24, 0, font, WS_EX_CLIENTEDGE);
+        // Refuse bare keys and Shift-only combos; Windows would otherwise steal ordinary typing.
+        SendMessageW(k, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, MAKELPARAM(HOTKEYF_CONTROL | HOTKEYF_ALT, 0));
+        SendMessageW(k, HKM_SETHOTKEY, i < keys.size() ? keys[i] : 0, 0);
+        st.keys.push_back(k);
+        st.clears.push_back(AddControl(dlg, L"BUTTON", L"Clear", WS_TABSTOP, 340, y, 68, 24,
+                                       IDC_HK_CLEAR_BASE + (int)i, font));
+    }
+    AddControl(dlg, L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, 236, listBottom + 8, 84, 28, IDOK, font);
+    AddControl(dlg, L"BUTTON", L"Cancel", WS_TABSTOP, 324, listBottom + 8, 84, 28, IDCANCEL, font);
+    UpdateHotkeyDlgEnabled(&st);
+
+    RunDialog(dlg, st.enable, st.done);
+    DeleteObject(font);
+    if (!st.ok) return false;
+
+    SetSetting(L"HotkeysEnabled", st.enabled ? 1 : 0);
+    for (size_t i = 0; i < profiles.size(); ++i) SetProfileHotkey(profiles[i], st.result[i]);
+    SetSetting(L"HotkeysConfigured", 1);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -463,7 +672,7 @@ enum {
     ID_SAVE = 1000,
     ID_OPEN_FOLDER,
     ID_AUTOSTART,
-    ID_HOTKEYS,
+    ID_HOTKEY_SETUP,
     ID_EXIT,
     ID_APPLY_BASE = 2000,   // + profile index
     ID_DELETE_BASE = 3000,  // + profile index
@@ -477,8 +686,9 @@ static HWND g_wnd;
 static NOTIFYICONDATAW g_nid;
 static UINT g_taskbarCreated;
 static std::vector<std::wstring> g_profiles;
-static int g_hotkeyCount = 0;
-static bool g_hotkeyOk[9];  // false if another app already owns that combination
+static std::vector<WORD> g_hotkeys;     // per profile, 0 = none (or hotkeys disabled)
+static std::vector<bool> g_hotkeyOk;    // false if another app already owns that combination
+static int g_hotkeyIds = 0;             // ids HOTKEY_BASE..+g_hotkeyIds may be registered
 
 static void Notify(const std::wstring& title, const std::wstring& text, bool error = false) {
     NOTIFYICONDATAW n = g_nid;
@@ -489,12 +699,23 @@ static void Notify(const std::wstring& title, const std::wstring& text, bool err
     Shell_NotifyIconW(NIM_MODIFY, &n);
 }
 
+static void UnregisterHotkeys() {
+    for (int i = 0; i < g_hotkeyIds; ++i) UnregisterHotKey(g_wnd, HOTKEY_BASE + i);
+    g_hotkeyIds = 0;
+}
+
 static void RefreshProfilesAndHotkeys() {
-    for (int i = 0; i < g_hotkeyCount; ++i) UnregisterHotKey(g_wnd, HOTKEY_BASE + i);
+    UnregisterHotkeys();
     g_profiles = ListProfiles();
-    g_hotkeyCount = HotkeysEnabled() ? (int)std::min<size_t>(g_profiles.size(), 9) : 0;
-    for (int i = 0; i < g_hotkeyCount; ++i)
-        g_hotkeyOk[i] = RegisterHotKey(g_wnd, HOTKEY_BASE + i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '1' + i) != 0;
+    g_hotkeys.assign(g_profiles.size(), 0);
+    g_hotkeyOk.assign(g_profiles.size(), false);
+    if (!HotkeysEnabled()) return;
+    g_hotkeyIds = (int)g_profiles.size();
+    for (size_t i = 0; i < g_profiles.size(); ++i) {
+        WORD hk = g_hotkeys[i] = GetProfileHotkey(g_profiles[i], i);
+        if (hk)
+            g_hotkeyOk[i] = RegisterHotKey(g_wnd, HOTKEY_BASE + (int)i, HotkeyModifiers(hk) | MOD_NOREPEAT, LOBYTE(hk)) != 0;
+    }
 }
 
 static void DoApply(size_t idx) {
@@ -538,10 +759,24 @@ static void ShowMenuImpl() {
     if (QueryConfig(QDC_ONLY_ACTIVE_PATHS, cur) == ERROR_SUCCESS) curSig = Signature(cur);
 
     HMENU m = CreatePopupMenu();
+    HMENU opt = CreatePopupMenu();
     HMENU del = CreatePopupMenu();
     HMENU ren = CreatePopupMenu();
     HMENU ovr = CreatePopupMenu();
 
+    // Options submenu: everything that is not "switch to a layout".
+    UINT sub = g_profiles.empty() ? MF_GRAYED : 0;
+    AppendMenuW(opt, MF_STRING, ID_SAVE, L"Save current layout as...");
+    AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)ovr, L"Update layout with current");
+    AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)ren, L"Rename");
+    AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)del, L"Delete");
+    AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(opt, MF_STRING, ID_HOTKEY_SETUP, L"Hotkeys...");
+    AppendMenuW(opt, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, L"Start with Windows");
+    AppendMenuW(opt, MF_STRING, ID_OPEN_FOLDER, L"Open profiles folder");
+
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)opt, L"Options");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     if (g_profiles.empty()) {
         AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"(no saved layouts yet)");
     }
@@ -554,23 +789,12 @@ static void ShowMenuImpl() {
             std::wstring d = DescribeProfile(pc);
             if (!d.empty()) label += L"   (" + d + L")";
         }
-        if ((int)i < g_hotkeyCount)
-            label += L"\tCtrl+Alt+" + std::to_wstring(i + 1) + (g_hotkeyOk[i] ? L"" : L" (in use)");
+        if (g_hotkeys[i]) label += L"\t" + HotkeyText(g_hotkeys[i]) + (g_hotkeyOk[i] ? L"" : L" (in use)");
         AppendMenuW(m, MF_STRING | (current ? MF_CHECKED : 0), ID_APPLY_BASE + i, label.c_str());
         AppendMenuW(del, MF_STRING, ID_DELETE_BASE + i, g_profiles[i].c_str());
         AppendMenuW(ren, MF_STRING, ID_RENAME_BASE + i, g_profiles[i].c_str());
         AppendMenuW(ovr, MF_STRING, ID_OVERWRITE_BASE + i, g_profiles[i].c_str());
     }
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_SAVE, L"Save current layout as...");
-    UINT sub = g_profiles.empty() ? MF_GRAYED : 0;
-    AppendMenuW(m, MF_POPUP | sub, (UINT_PTR)ovr, L"Update layout with current");
-    AppendMenuW(m, MF_POPUP | sub, (UINT_PTR)ren, L"Rename");
-    AppendMenuW(m, MF_POPUP | sub, (UINT_PTR)del, L"Delete");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_OPEN_FOLDER, L"Open profiles folder");
-    AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, L"Start with Windows");
-    AppendMenuW(m, MF_STRING | (HotkeysEnabled() ? MF_CHECKED : 0), ID_HOTKEYS, L"Enable hotkeys (Ctrl+Alt+1...9)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
 
@@ -588,8 +812,12 @@ static void ShowMenuImpl() {
         ShellExecuteW(nullptr, L"open", ProfilesDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (cmd == ID_AUTOSTART) {
         SetAutostart(!AutostartEnabled());
-    } else if (cmd == ID_HOTKEYS) {
-        SetSetting(L"HotkeysEnabled", HotkeysEnabled() ? 0 : 1);
+    } else if (cmd == ID_HOTKEY_SETUP) {
+        std::vector<std::wstring> profiles = g_profiles;
+        std::vector<WORD> keys;
+        for (size_t i = 0; i < profiles.size(); ++i) keys.push_back(GetProfileHotkey(profiles[i], i));
+        UnregisterHotkeys();  // so pressing a combination in the dialog doesn't trigger it
+        SetupHotkeys(profiles, keys);
         RefreshProfilesAndHotkeys();
     } else if (cmd == ID_EXIT) {
         DestroyWindow(g_wnd);
@@ -600,6 +828,7 @@ static void ShowMenuImpl() {
         if (MessageBoxW(g_wnd, (L"Delete layout \"" + n + L"\"?").c_str(), L"Monitor Profiles",
                         MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES) {
             DeleteFileW(ProfilePath(n).c_str());
+            DeleteProfileHotkey(n);
             RefreshProfilesAndHotkeys();
         }
     } else if (cmd >= ID_RENAME_BASE && cmd < ID_RENAME_BASE + 1000) {
@@ -607,8 +836,10 @@ static void ShowMenuImpl() {
         if (PromptText(L"Rename layout", L"New name:", name)) {
             name = SanitizeName(name);
             if (!name.empty() && name != old) {
-                if (MoveFileExW(ProfilePath(old).c_str(), ProfilePath(name).c_str(), 0))
+                if (MoveFileExW(ProfilePath(old).c_str(), ProfilePath(name).c_str(), 0)) {
+                    RenameProfileHotkey(old, name);
                     RefreshProfilesAndHotkeys();
+                }
                 else
                     Notify(L"Rename failed", L"A layout with that name may already exist.", true);
             }
@@ -645,7 +876,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_HOTKEY:
-        if (wp >= HOTKEY_BASE && wp < (WPARAM)(HOTKEY_BASE + g_hotkeyCount)) DoApply(wp - HOTKEY_BASE);
+        if (wp >= HOTKEY_BASE && wp < (WPARAM)(HOTKEY_BASE + g_hotkeyIds)) DoApply(wp - HOTKEY_BASE);
         return 0;
     case WM_CLOSE:
         DestroyWindow(h);
@@ -758,14 +989,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     RefreshProfilesAndHotkeys();
     if (g_profiles.empty())
         Notify(L"Monitor Profiles is running",
-               L"Click the tray icon and choose \"Save current layout as...\" to store your first layout.");
+               L"Click the tray icon and choose Options > \"Save current layout as...\" to store your first layout.");
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    for (int i = 0; i < g_hotkeyCount; ++i) UnregisterHotKey(g_wnd, HOTKEY_BASE + i);
+    UnregisterHotkeys();
     CloseHandle(mutex);
     return 0;
 }

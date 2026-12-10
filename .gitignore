@@ -1,0 +1,4 @@
+MonitorProfiles.exe
+*.res
+*.obj
+out/
