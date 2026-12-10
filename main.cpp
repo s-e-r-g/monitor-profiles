@@ -740,6 +740,12 @@ static void DoSave(std::wstring name) {
     }
 }
 
+// The app sits idle in the tray almost all the time: give its pages back to Windows whenever it goes idle.
+// They fault back in (a few ms) the next time the menu opens or a hotkey fires.
+static void TrimMemory() {
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
 static void ShowMenuImpl();
 static void ShowMenu() {
     static bool busy = false;  // prevent re-entry while a dialog from the menu is open
@@ -747,6 +753,7 @@ static void ShowMenu() {
     busy = true;
     ShowMenuImpl();
     busy = false;
+    TrimMemory();
 }
 
 static void ShowMenuImpl() {
@@ -870,7 +877,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_HOTKEY:
-        if (wp >= HOTKEY_BASE && wp < (WPARAM)(HOTKEY_BASE + g_hotkeyIds)) DoApply(wp - HOTKEY_BASE);
+        if (wp >= HOTKEY_BASE && wp < (WPARAM)(HOTKEY_BASE + g_hotkeyIds)) {
+            DoApply(wp - HOTKEY_BASE);
+            TrimMemory();
+        }
         return 0;
     case WM_CLOSE:
         DestroyWindow(h);
@@ -984,6 +994,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (g_profiles.empty())
         Notify(L"Monitor Profiles is running",
                L"Click the tray icon and choose Options > \"Save current layout as...\" to store your first layout.");
+
+    // Low memory priority: when RAM is tight, Windows evicts this app's pages before anyone else's.
+    MEMORY_PRIORITY_INFORMATION mp = {MEMORY_PRIORITY_VERY_LOW};
+    SetProcessInformation(GetCurrentProcess(), ProcessMemoryPriority, &mp, sizeof(mp));
+    TrimMemory();
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {

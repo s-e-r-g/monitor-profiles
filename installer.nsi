@@ -4,10 +4,11 @@
 Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "Sections.nsh"
 
 !define APPNAME   "Monitor Profiles"
 !define APPEXE    "MonitorProfiles.exe"
-!define VERSION   "1.0.1"
+!define VERSION   "1.0.2"
 !define PUBLISHER "Serhii Ponomarenko"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorProfiles"
 !define RUNKEY    "Software\Microsoft\Windows\CurrentVersion\Run"
@@ -48,11 +49,21 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 Serhii Ponomarenko. MIT Lic
 
 !insertmacro MUI_LANGUAGE "English"
 
+Var WasRunning   ; 1 if the tray app was running before we closed it
+
 ; Close a running copy so the exe can be replaced / removed.
+; The tray app holds the mutex Local\MonitorProfilesTray while it runs.
 !macro CloseRunning
-  IfFileExists "$INSTDIR\${APPEXE}" 0 +3
+  StrCpy $WasRunning 0
+  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\MonitorProfilesTray") p .r0'
+  ${If} $0 P<> 0
+    StrCpy $WasRunning 1
+    System::Call 'kernel32::CloseHandle(p r0)'
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\${APPEXE}"
     ExecWait '"$INSTDIR\${APPEXE}" --exit'
     Sleep 300
+  ${EndIf}
 !macroend
 
 Section "!${APPNAME}" SecMain
@@ -95,6 +106,30 @@ SectionEnd
 Section "Start with Windows" SecAutostart
   WriteRegStr HKCU "${RUNKEY}" "MonitorProfiles" '"$INSTDIR\${APPEXE}"'
 SectionEnd
+
+Section "-Finish"
+  ; Unticked "Start with Windows" (e.g. on upgrade, after the user turned autostart off) removes the entry.
+  ${IfNot} ${SectionIsSelected} ${SecAutostart}
+    DeleteRegValue HKCU "${RUNKEY}" "MonitorProfiles"
+  ${EndIf}
+  ; A silent upgrade has no finish page: bring back the tray app if it was running.
+  ${If} ${Silent}
+  ${AndIf} $WasRunning == 1
+    Exec '"$INSTDIR\${APPEXE}"'
+  ${EndIf}
+SectionEnd
+
+Function .onInit
+  ; Upgrade: preselect "Start with Windows" only if autostart is currently on.
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "InstallLocation"
+  ${If} $0 != ""
+    ClearErrors
+    ReadRegStr $1 HKCU "${RUNKEY}" "MonitorProfiles"
+    ${If} ${Errors}
+      !insertmacro UnselectSection ${SecAutostart}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain}      "The ${APPNAME} tray application."
