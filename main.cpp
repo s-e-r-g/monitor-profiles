@@ -16,7 +16,7 @@
 //   MonitorProfiles.exe --monitors      list connected monitors and their inputs
 //   MonitorProfiles.exe --input N CODE  switch monitor N to input CODE (hex) now
 //
-// Optional global hotkeys (off by default; set up in tray menu > Options > Hotkeys...).
+// Optional global hotkeys (off by default; set up in tray menu > Options > Edit layouts...).
 // Until customised, Ctrl+Alt+1..9 apply profiles 1..9 (menu order).
 
 #ifndef UNICODE
@@ -557,17 +557,15 @@ static bool WriteProfile(const std::wstring& name, const DisplayConfig& cfg, std
     return ok;
 }
 
-// Saves the current layout. Each monitor's input is captured as it is now, unless `keepInputs`
-// and the existing profile already has a choice for that monitor (used by "Update layout").
-static bool SaveProfile(const std::wstring& name, std::wstring& err, bool keepInputs = false) {
-    DisplayConfig cfg;
+// Captures the current layout into `cfg`. Each monitor's input is read as it is now, unless `old`
+// already has a choice for that monitor (used by "Update with current").
+static bool CaptureCurrent(DisplayConfig& cfg, const DisplayConfig* old, std::wstring& err) {
     LONG rc = QueryConfig(QDC_ONLY_ACTIVE_PATHS, cfg);
     if (rc != ERROR_SUCCESS) {
         err = L"QueryDisplayConfig failed (" + std::to_wstring(rc) + L")";
         return false;
     }
-    DisplayConfig old;
-    bool haveOld = keepInputs && LoadProfile(name, old);
+    bool haveOld = old != nullptr;
     auto mons = OpenPhysicalMonitors();
     for (size_t i = 0; i < cfg.paths.size(); ++i) {
         const std::wstring& id = cfg.monitorIds[i];
@@ -577,7 +575,7 @@ static bool SaveProfile(const std::wstring& name, std::wstring& err, bool keepIn
         wcsncpy(r.name, MonitorFriendlyName(cfg.paths[i]).c_str(), 63);
         bool kept = false;
         if (haveOld)
-            for (auto& o : old.inputs)
+            for (auto& o : old->inputs)
                 if (_wcsicmp(o.monitorId, r.monitorId) == 0) {
                     r.code = o.code;
                     kept = true;
@@ -589,14 +587,19 @@ static bool SaveProfile(const std::wstring& name, std::wstring& err, bool keepIn
     ClosePhysicalMonitors(mons);
     // Keep choices for monitors this layout turns off ("off in layout" rows of the inputs dialog).
     if (haveOld)
-        for (auto& o : old.inputs) {
+        for (auto& o : old->inputs) {
             if (!o.code) continue;
             bool have = false;
             for (auto& r : cfg.inputs)
                 if (_wcsicmp(r.monitorId, o.monitorId) == 0) have = true;
             if (!have) cfg.inputs.push_back(o);
         }
-    return WriteProfile(name, cfg, err);
+    return true;
+}
+
+static bool SaveProfile(const std::wstring& name, std::wstring& err) {
+    DisplayConfig cfg;
+    return CaptureCurrent(cfg, nullptr, err) && WriteProfile(name, cfg, err);
 }
 
 static bool LoadProfile(const std::wstring& name, DisplayConfig& cfg) {
@@ -810,13 +813,6 @@ static void DeleteProfileHotkey(const std::wstring& name) {
     RegDeleteKeyValueW(HKEY_CURRENT_USER, kHotkeysKey, name.c_str());
 }
 
-static void RenameProfileHotkey(const std::wstring& from, const std::wstring& to) {
-    WORD hk;
-    if (!ReadProfileHotkey(from, hk)) return;
-    SetProfileHotkey(to, hk);
-    DeleteProfileHotkey(from);
-}
-
 static UINT HotkeyModifiers(WORD hk) {
     BYTE f = HIBYTE(hk);
     UINT m = 0;
@@ -1000,140 +996,347 @@ static bool PromptText(const WCHAR* title, const WCHAR* label, std::wstring& val
 }
 
 // ---------------------------------------------------------------------------
-// Hotkey setup dialog
+// Edit layouts dialog
 // ---------------------------------------------------------------------------
+// One window for everything about saved layouts: what each one contains, rename, update from the
+// current setup, delete, hotkey and monitor inputs. Nothing is written until OK.
 
-enum { IDC_HK_ENABLE = 100, IDC_HK_CLEAR_BASE = 200 };
+enum {
+    IDC_EL_LIST = 100,
+    IDC_EL_RENAME,
+    IDC_EL_UPDATE,
+    IDC_EL_DELETE,
+    IDC_EL_HKCLEAR,
+    IDC_EL_HKENABLE,
+};
+static const UINT WM_SCAN_DONE = WM_APP + 10;
 
-struct HotkeyDlgState {
-    bool done = false;
-    bool ok = false;
-    bool enabled = false;
-    HWND enable = nullptr;
-    std::vector<HWND> keys, clears;
-    std::vector<WORD> result;
+struct LayoutEntry {
+    std::wstring orig, name;  // file name when the dialog opened / name to save under
+    DisplayConfig cfg;
+    WORD hotkey = 0;
+    bool loaded = false;   // cfg holds the file's content
+    bool deleted = false;
+    bool dirty = false;    // cfg must be written on OK
+    bool updated = false;  // captured from the current setup in this dialog
 };
 
-static void UpdateHotkeyDlgEnabled(HotkeyDlgState* st) {
-    BOOL on = SendMessageW(st->enable, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    for (HWND k : st->keys) EnableWindow(k, on);
-    for (HWND c : st->clears) EnableWindow(c, on);
+// DDC/CI capabilities can take a second per monitor, so the dialog opens at once and the monitors are
+// read on a worker thread. Shared by the dialog and the thread; whichever lets go last frees it.
+struct ScanJob {
+    LONG refs = 2;
+    HWND notify = nullptr;
+    std::vector<MonitorScan> result;
+};
+
+static void ReleaseScanJob(ScanJob* j) {
+    if (InterlockedDecrement(&j->refs) == 0) delete j;
 }
 
-static LRESULT CALLBACK HotkeyDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* st = (HotkeyDlgState*)GetWindowLongPtrW(h, GWLP_USERDATA);
-    switch (msg) {
-    case WM_COMMAND: {
-        int id = LOWORD(wp);
-        if (id == IDOK) {
-            st->enabled = SendMessageW(st->enable, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            st->result.clear();
-            for (HWND k : st->keys) st->result.push_back((WORD)SendMessageW(k, HKM_GETHOTKEY, 0, 0));
-            for (size_t i = 0; i < st->result.size(); ++i)
-                for (size_t j = i + 1; j < st->result.size(); ++j)
-                    if (st->result[i] && st->result[i] == st->result[j]) {
-                        MessageBoxW(h, (HotkeyText(st->result[i]) + L" is assigned to more than one layout.").c_str(),
-                                    L"Hotkeys", MB_OK | MB_ICONWARNING);
-                        SetFocus(st->keys[j]);
-                        return 0;
-                    }
-            st->ok = true;
-        }
-        if (id == IDOK || id == IDCANCEL) {
-            st->done = true;
-            DestroyWindow(h);
-            return 0;
-        }
-        if (id == IDC_HK_ENABLE) {
-            UpdateHotkeyDlgEnabled(st);
-            return 0;
-        }
-        size_t i = (size_t)(id - IDC_HK_CLEAR_BASE);
-        if (id >= IDC_HK_CLEAR_BASE && i < st->keys.size()) {
-            SendMessageW(st->keys[i], HKM_SETHOTKEY, 0, 0);
-            SetFocus(st->keys[i]);
-            return 0;
-        }
-        break;
-    }
-    case WM_CLOSE:
-        st->done = true;
-        DestroyWindow(h);
-        return 0;
-    }
-    return DefWindowProcW(h, msg, wp, lp);
+static DWORD WINAPI ScanThread(LPVOID p) {
+    auto* j = (ScanJob*)p;
+    j->result = ScanMonitors();
+    PostMessageW(j->notify, WM_SCAN_DONE, 0, 0);  // fails harmlessly if the dialog is already closed
+    ReleaseScanJob(j);
+    return 0;
 }
 
-// Shows the hotkey dialog for `profiles` (current hotkeys in `keys`). On OK, writes the new settings.
-static bool SetupHotkeys(const std::vector<std::wstring>& profiles, const std::vector<WORD>& keys) {
-    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_HOTKEY_CLASS};
-    InitCommonControlsEx(&icc);
-    RegisterDialogClass(L"MonitorProfilesHotkeys", HotkeyDlgProc);
-    HFONT font = DialogFont();
+struct EditDlgState {
+    bool done = false, ok = false, hotkeysOn = false;
+    std::vector<LayoutEntry> e;
+    std::vector<ConnectedMonitor> connected;
+    std::vector<MonitorScan> scan;
+    bool scanned = false;
+    ScanJob* job = nullptr;
+    std::wstring curSig;
+    int sel = -1;  // index into e, -1 = none
+    HFONT font = nullptr;
+    HWND dlg = nullptr, list = nullptr, desc = nullptr, rename = nullptr, update = nullptr, del = nullptr;
+    HWND hotkey = nullptr, hkClear = nullptr, hkEnable = nullptr, inputsHdr = nullptr;
+    std::vector<HWND> rowWnds, combos;
+    int paneX = 0, paneW = 0, rowsTop = 0;
+};
 
-    const int rowH = 32, top = 72;
-    int rows = std::max<int>(1, (int)profiles.size());
-    int listBottom = top + rows * rowH;
-    HotkeyDlgState st;
-    HWND dlg = CreateDialogWindow(L"MonitorProfilesHotkeys", L"Hotkeys", S(420), S(listBottom + 48), &st);
+static const int kInputRowH = 32;
 
-    st.enable = AddControl(dlg, L"BUTTON", L"&Enable global hotkeys", WS_TABSTOP | BS_AUTOCHECKBOX, 12, 12, 396, 22,
-                           IDC_HK_ENABLE, font);
-    SendMessageW(st.enable, BM_SETCHECK, HotkeysEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
-    AddControl(dlg, L"STATIC", L"Click a box and press a key combination with Ctrl and/or Alt.", 0, 12, 40, 396, 20,
-               0, font);
+static std::wstring MonitorLabel(const DisplayConfig& cfg, const std::wstring& id, size_t n) {
+    if (!id.empty())
+        for (auto& r : cfg.inputs)
+            if (_wcsicmp(r.monitorId, id.c_str()) == 0 && r.name[0]) return r.name;
+    return L"Monitor " + std::to_wstring(n);
+}
 
-    if (profiles.empty())
-        AddControl(dlg, L"STATIC", L"(no saved layouts yet)", 0, 12, top + 4, 396, 20, 0, font);
-    for (size_t i = 0; i < profiles.size(); ++i) {
-        int y = top + (int)i * rowH;
-        AddControl(dlg, L"STATIC", profiles[i].c_str(), SS_ENDELLIPSIS | SS_NOPREFIX, 12, y + 3, 186, 20, 0, font);
-        HWND k = AddControl(dlg, HOTKEY_CLASSW, L"", WS_TABSTOP, 204, y, 130, 24, 0, font, WS_EX_CLIENTEDGE);
-        // Refuse bare keys and Shift-only combos; Windows would otherwise steal ordinary typing.
-        SendMessageW(k, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, MAKELPARAM(HOTKEYF_CONTROL | HOTKEYF_ALT, 0));
-        SendMessageW(k, HKM_SETHOTKEY, i < keys.size() ? keys[i] : 0, 0);
-        st.keys.push_back(k);
-        st.clears.push_back(AddControl(dlg, L"BUTTON", L"Clear", WS_TABSTOP, 340, y, 68, 24,
-                                       IDC_HK_CLEAR_BASE + (int)i, font));
+// One line per monitor the layout turns on.
+static std::wstring DescribeProfileLong(const DisplayConfig& cfg) {
+    std::wstring out;
+    size_t n = 0;
+    for (size_t i = 0; i < cfg.paths.size(); ++i) {
+        const auto& p = cfg.paths[i];
+        if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+        std::wstring line = MonitorLabel(cfg, i < cfg.monitorIds.size() ? cfg.monitorIds[i] : L"", ++n) + L":  ";
+        UINT32 si = p.sourceInfo.modeInfoIdx, ti = p.targetInfo.modeInfoIdx;
+        bool primary = false;
+        if (si < cfg.modes.size() && cfg.modes[si].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+            const auto& sm = cfg.modes[si].sourceMode;
+            WCHAR b[80];
+            swprintf(b, 80, L"%ux%u at %ld,%ld", sm.width, sm.height, sm.position.x, sm.position.y);
+            line += b;
+            primary = sm.position.x == 0 && sm.position.y == 0;
+        }
+        if (ti < cfg.modes.size() && cfg.modes[ti].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+            const auto& vs = cfg.modes[ti].targetMode.targetVideoSignalInfo.vSyncFreq;
+            if (vs.Denominator)
+                line += L", " + std::to_wstring((vs.Numerator + vs.Denominator / 2) / vs.Denominator) + L" Hz";
+        }
+        switch (p.targetInfo.rotation) {
+        case DISPLAYCONFIG_ROTATION_ROTATE90: line += L", rotated 90°"; break;
+        case DISPLAYCONFIG_ROTATION_ROTATE180: line += L", rotated 180°"; break;
+        case DISPLAYCONFIG_ROTATION_ROTATE270: line += L", rotated 270°"; break;
+        default: break;
+        }
+        if (primary) line += L", primary";
+        if (!out.empty()) out += L"\r\n";
+        out += line;
     }
-    AddControl(dlg, L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, 236, listBottom + 8, 84, 28, IDOK, font);
-    AddControl(dlg, L"BUTTON", L"Cancel", WS_TABSTOP, 324, listBottom + 8, 84, 28, IDCANCEL, font);
-    UpdateHotkeyDlgEnabled(&st);
+    return out.empty() ? L"(no monitors)" : out;
+}
 
-    RunDialog(dlg, st.enable, st.done);
-    DeleteObject(font);
-    if (!st.ok) return false;
+static const MonitorScan* FindScan(const EditDlgState* st, const WCHAR* id) {
+    for (auto& m : st->scan)
+        if (_wcsicmp(m.id.c_str(), id) == 0) return &m;
+    return nullptr;
+}
 
-    SetSetting(L"HotkeysEnabled", st.enabled ? 1 : 0);
-    for (size_t i = 0; i < profiles.size(); ++i) SetProfileHotkey(profiles[i], st.result[i]);
-    SetSetting(L"HotkeysConfigured", 1);
+static std::wstring InputRowLabel(const EditDlgState* st, const DisplayConfig& cfg, const InputRec& r,
+                                  const MonitorScan* s) {
+    bool inLayout = false, isConnected = false, active = false;
+    for (auto& id : cfg.monitorIds)
+        if (_wcsicmp(id.c_str(), r.monitorId) == 0) inLayout = true;
+    for (auto& c : st->connected)
+        if (_wcsicmp(c.id.c_str(), r.monitorId) == 0) {
+            isConnected = true;
+            active = c.active;
+        }
+    std::wstring label = s ? s->name : r.name;
+    if (!inLayout) label += L" - off in layout";
+    if (!isConnected) label += L" (not connected)";
+    else if (st->scanned && active && (!s || !s->current)) label += L" (no DDC/CI)";
+    return label;
+}
+
+// Choices: what the monitor reports, else the list remembered from when it was last on, else the common
+// MCCS codes; plus the saved and current values.
+static void FillInputCombo(HWND c, const InputRec& r, const MonitorScan* s) {
+    static const UINT32 kCommon[] = {0x0F, 0x10, 0x11, 0x12, 0x03, 0x01};
+    std::vector<UINT32> codes = (s && !s->inputs.empty()) ? s->inputs : CachedInputList(r.monitorId);
+    if (codes.empty()) codes.assign(std::begin(kCommon), std::end(kCommon));
+    for (UINT32 extra : {r.code, s ? s->current : 0u})
+        if (extra && std::find(codes.begin(), codes.end(), extra) == codes.end()) codes.push_back(extra);
+    auto add = [&](const std::wstring& text, UINT32 code) {
+        LRESULT idx = SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)text.c_str());
+        SendMessageW(c, CB_SETITEMDATA, idx, code);
+        if (code == r.code) SendMessageW(c, CB_SETCURSEL, idx, 0);
+    };
+    add(L"Don't change", 0);
+    for (UINT32 code : codes) add(InputName(code) + (s && s->current == code ? L"  - now" : L""), code);
+}
+
+// Pulls what the user changed in the right-hand pane back into the selected entry.
+static void StorePane(EditDlgState* st) {
+    if (st->sel < 0) return;
+    LayoutEntry& le = st->e[st->sel];
+    le.hotkey = (WORD)SendMessageW(st->hotkey, HKM_GETHOTKEY, 0, 0);
+    for (size_t i = 0; i < st->combos.size() && i < le.cfg.inputs.size(); ++i) {
+        LRESULT sel = SendMessageW(st->combos[i], CB_GETCURSEL, 0, 0);
+        UINT32 code = sel == CB_ERR ? 0 : (UINT32)SendMessageW(st->combos[i], CB_GETITEMDATA, sel, 0);
+        if (code != le.cfg.inputs[i].code) {
+            le.cfg.inputs[i].code = code;
+            le.dirty = true;
+        }
+    }
+}
+
+static void ShowPane(EditDlgState* st) {
+    for (HWND w : st->rowWnds) DestroyWindow(w);
+    st->rowWnds.clear();
+    st->combos.clear();
+
+    LayoutEntry* le = st->sel >= 0 ? &st->e[st->sel] : nullptr;
+    std::wstring d;
+    if (!le)
+        d = L"(no saved layouts)";
+    else if (!le->loaded)
+        d = L"Cannot read this layout file. Update it with the current layout, or delete it.";
+    else {
+        d = DescribeProfileLong(le->cfg);
+        if (le->updated) d += L"\r\n(updated from the current layout; saved when you press OK)";
+    }
+    SetWindowTextW(st->desc, d.c_str());
+
+    bool hkOn = SendMessageW(st->hkEnable, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    EnableWindow(st->rename, le && le->loaded);
+    EnableWindow(st->update, le && st->scanned);  // no DDC/CI from two threads at once
+    EnableWindow(st->del, le != nullptr);
+    EnableWindow(st->hotkey, le && hkOn);
+    EnableWindow(st->hkClear, le && hkOn);
+    SendMessageW(st->hotkey, HKM_SETHOTKEY, le ? le->hotkey : 0, 0);
+    SetWindowTextW(st->inputsHdr, st->scanned
+                                      ? L"Switch monitor inputs when this layout is applied (DDC/CI):"
+                                      : L"Reading monitors over DDC/CI, please wait...");
+    if (!le || !le->loaded) return;
+
+    HWND prev = st->inputsHdr;  // keep the rows in tab order after the header
+    for (size_t i = 0; i < le->cfg.inputs.size(); ++i) {
+        const InputRec& r = le->cfg.inputs[i];
+        const MonitorScan* s = FindScan(st, r.monitorId);
+        int y = st->rowsTop + (int)i * kInputRowH;
+        HWND l = AddControl(st->dlg, L"STATIC", InputRowLabel(st, le->cfg, r, s).c_str(),
+                            SS_ENDELLIPSIS | SS_NOPREFIX, st->paneX, y + 4, 214, 20, 0, st->font);
+        HWND c = AddControl(st->dlg, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, st->paneX + 220,
+                            y, st->paneW - 220, 240, 0, st->font);
+        FillInputCombo(c, r, s);
+        SetWindowPos(l, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(c, l, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        prev = c;
+        st->rowWnds.push_back(l);
+        st->rowWnds.push_back(c);
+        st->combos.push_back(c);
+    }
+}
+
+// Rebuilds the layout list (without deleted entries) and keeps st->sel selected, or the first one.
+static void FillList(EditDlgState* st) {
+    SendMessageW(st->list, LB_RESETCONTENT, 0, 0);
+    int selPos = -1;
+    for (size_t i = 0; i < st->e.size(); ++i) {
+        const LayoutEntry& le = st->e[i];
+        if (le.deleted) continue;
+        std::wstring t = le.name;
+        if (le.loaded && !st->curSig.empty() && Signature(le.cfg) == st->curSig) t += L"  (current)";
+        LRESULT pos = SendMessageW(st->list, LB_ADDSTRING, 0, (LPARAM)t.c_str());
+        SendMessageW(st->list, LB_SETITEMDATA, pos, (LPARAM)i);
+        if ((int)i == st->sel) selPos = (int)pos;
+    }
+    if (selPos < 0 && SendMessageW(st->list, LB_GETCOUNT, 0, 0) > 0) selPos = 0;
+    st->sel = selPos >= 0 ? (int)SendMessageW(st->list, LB_GETITEMDATA, selPos, 0) : -1;
+    SendMessageW(st->list, LB_SETCURSEL, selPos, 0);
+}
+
+static void EditRename(EditDlgState* st) {
+    if (st->sel < 0) return;
+    StorePane(st);
+    LayoutEntry& le = st->e[st->sel];
+    std::wstring name = le.name;
+    EnableWindow(st->dlg, FALSE);
+    bool ok = PromptText(L"Rename layout", L"New name:", name);
+    EnableWindow(st->dlg, TRUE);
+    SetForegroundWindow(st->dlg);
+    if (!ok) return;
+    name = SanitizeName(name);
+    if (name.empty() || name == le.name) return;
+    for (size_t i = 0; i < st->e.size(); ++i)
+        if ((int)i != st->sel && !st->e[i].deleted && _wcsicmp(st->e[i].name.c_str(), name.c_str()) == 0) {
+            MessageBoxW(st->dlg, (L"A layout named \"" + st->e[i].name + L"\" already exists.").c_str(),
+                        L"Rename layout", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    le.name = name;
+    FillList(st);
+    ShowPane(st);
+}
+
+static void EditUpdate(EditDlgState* st) {
+    if (st->sel < 0) return;
+    StorePane(st);
+    LayoutEntry& le = st->e[st->sel];
+    DisplayConfig cfg;
+    std::wstring err;
+    HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    bool ok = CaptureCurrent(cfg, le.loaded ? &le.cfg : nullptr, err);  // keeps the input choices shown
+    SetCursor(old);
+    if (!ok) {
+        MessageBoxW(st->dlg, err.c_str(), L"Update layout", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    EnsureInputRecs(cfg, &st->scan, &st->connected);
+    le.cfg = cfg;
+    le.loaded = le.dirty = le.updated = true;
+    FillList(st);
+    ShowPane(st);
+}
+
+static void EditDelete(EditDlgState* st) {
+    if (st->sel < 0) return;
+    StorePane(st);
+    st->e[st->sel].deleted = true;
+    int next = -1;
+    for (int i = st->sel + 1; i < (int)st->e.size() && next < 0; ++i)
+        if (!st->e[i].deleted) next = i;
+    for (int i = st->sel - 1; i >= 0 && next < 0; --i)
+        if (!st->e[i].deleted) next = i;
+    st->sel = next;
+    FillList(st);
+    ShowPane(st);
+}
+
+static bool CheckHotkeys(EditDlgState* st) {
+    for (size_t i = 0; i < st->e.size(); ++i)
+        for (size_t j = i + 1; j < st->e.size(); ++j) {
+            const LayoutEntry &a = st->e[i], &b = st->e[j];
+            if (a.deleted || b.deleted || !a.hotkey || a.hotkey != b.hotkey) continue;
+            MessageBoxW(st->dlg,
+                        (HotkeyText(a.hotkey) + L" is used by both \"" + a.name + L"\" and \"" + b.name + L"\".")
+                            .c_str(),
+                        L"Hotkeys", MB_OK | MB_ICONWARNING);
+            st->sel = (int)j;
+            FillList(st);
+            ShowPane(st);
+            SetFocus(st->hotkey);
+            return false;
+        }
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// Monitor inputs dialog (per profile)
-// ---------------------------------------------------------------------------
-
-struct InputsDlgState {
-    bool done = false;
-    bool ok = false;
-    std::vector<HWND> combos;
-    std::vector<UINT32> result;
-};
-
-static LRESULT CALLBACK InputsDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* st = (InputsDlgState*)GetWindowLongPtrW(h, GWLP_USERDATA);
+static LRESULT CALLBACK EditDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = (EditDlgState*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (msg == WM_SCAN_DONE && st) {
+        StorePane(st);
+        st->scan = st->job->result;  // the thread is done with it
+        st->scanned = true;
+        ShowPane(st);
+        return 0;
+    }
     switch (msg) {
     case WM_COMMAND:
-        if (LOWORD(wp) == IDOK) {
-            st->result.clear();
-            for (HWND c : st->combos) {
-                LRESULT sel = SendMessageW(c, CB_GETCURSEL, 0, 0);
-                st->result.push_back(sel == CB_ERR ? 0 : (UINT32)SendMessageW(c, CB_GETITEMDATA, sel, 0));
+        switch (LOWORD(wp)) {
+        case IDC_EL_LIST:
+            if (HIWORD(wp) == LBN_SELCHANGE) {
+                StorePane(st);
+                LRESULT pos = SendMessageW(st->list, LB_GETCURSEL, 0, 0);
+                st->sel = pos == LB_ERR ? -1 : (int)SendMessageW(st->list, LB_GETITEMDATA, pos, 0);
+                ShowPane(st);
             }
+            return 0;
+        case IDC_EL_RENAME: EditRename(st); return 0;
+        case IDC_EL_UPDATE: EditUpdate(st); return 0;
+        case IDC_EL_DELETE: EditDelete(st); return 0;
+        case IDC_EL_HKCLEAR:
+            SendMessageW(st->hotkey, HKM_SETHOTKEY, 0, 0);
+            SetFocus(st->hotkey);
+            return 0;
+        case IDC_EL_HKENABLE:
+            StorePane(st);
+            ShowPane(st);
+            return 0;
+        case IDOK:
+            StorePane(st);
+            if (!CheckHotkeys(st)) return 0;
+            st->hotkeysOn = SendMessageW(st->hkEnable, BM_GETCHECK, 0, 0) == BST_CHECKED;
             st->ok = true;
-        }
-        if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+            st->done = true;
+            DestroyWindow(h);
+            return 0;
+        case IDCANCEL:
             st->done = true;
             DestroyWindow(h);
             return 0;
@@ -1147,84 +1350,140 @@ static LRESULT CALLBACK InputsDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-// Lets the user pick, per monitor of profile `name`, which input to select when the profile is applied.
-static bool SetupInputs(const std::wstring& name, std::wstring& err) {
-    DisplayConfig cfg;
-    if (!LoadProfile(name, cfg)) {
-        err = L"Cannot read profile \"" + name + L"\"";
+// Writes what the dialog changed. Returns a description of anything that could not be saved.
+static std::wstring CommitLayoutEdits(std::vector<LayoutEntry>& e) {
+    std::wstring errs;
+    for (auto& x : e) {
+        if (x.deleted || !x.loaded || (x.name == x.orig && !x.dirty)) continue;
+        if (x.name != x.orig && _wcsicmp(x.name.c_str(), x.orig.c_str()) == 0)  // only the case changed
+            MoveFileExW(ProfilePath(x.orig).c_str(), ProfilePath(x.name).c_str(), 0);
+        std::wstring err;
+        if (!WriteProfile(x.name, x.cfg, err)) {
+            errs += (errs.empty() ? L"" : L" ") + x.name + L": " + err + L".";
+            x.name = x.orig;  // keep the old file under its old name
+        }
+    }
+    // Files of deleted or renamed layouts, unless another layout now uses that name (contents are in memory
+    // and were just written above).
+    auto kept = [&](const std::wstring& n) {
+        for (auto& x : e)
+            if (!x.deleted && _wcsicmp(x.name.c_str(), n.c_str()) == 0) return true;
         return false;
+    };
+    for (auto& x : e)
+        if ((x.deleted || x.name != x.orig) && !kept(x.orig)) DeleteFileW(ProfilePath(x.orig).c_str());
+
+    for (auto& x : e) DeleteProfileHotkey(x.orig);
+    for (auto& x : e)
+        if (!x.deleted) SetProfileHotkey(x.name, x.hotkey);
+    SetSetting(L"HotkeysConfigured", 1);
+    return errs;
+}
+
+// Shows the Edit layouts window for `profiles` and saves the changes on OK. Returns an error message,
+// or "" when everything went through (or the dialog was cancelled).
+static std::wstring EditLayouts(const std::vector<std::wstring>& profiles) {
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_HOTKEY_CLASS};
+    InitCommonControlsEx(&icc);
+    RegisterDialogClass(L"MonitorProfilesEdit", EditDlgProc);
+
+    EditDlgState st;
+    st.connected = ConnectedMonitors();  // fast (no DDC/CI); enough to size the window and name monitors
+    DisplayConfig cur;
+    if (QueryConfig(QDC_ONLY_ACTIVE_PATHS, cur) == ERROR_SUCCESS) st.curSig = Signature(cur);
+    for (size_t i = 0; i < profiles.size(); ++i) {
+        LayoutEntry le;
+        le.orig = le.name = profiles[i];
+        le.loaded = LoadProfile(profiles[i], le.cfg);
+        if (le.loaded) EnsureInputRecs(le.cfg, nullptr, &st.connected);
+        le.hotkey = GetProfileHotkey(profiles[i], i);
+        st.e.push_back(le);
     }
-    HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-    std::vector<MonitorScan> scan = ScanMonitors();
-    std::vector<ConnectedMonitor> connected = ConnectedMonitors();
-    SetCursor(old);
-    EnsureInputRecs(cfg, &scan, &connected);
 
-    RegisterDialogClass(L"MonitorProfilesInputs", InputsDlgProc);
-    HFONT font = DialogFont();
-    const int rowH = 34, top = 64;
-    int rows = std::max<int>(1, (int)cfg.inputs.size());
-    int listBottom = top + rows * rowH;
-    InputsDlgState st;
-    HWND dlg = CreateDialogWindow(L"MonitorProfilesInputs", (L"Monitor inputs - " + name).c_str(), S(540),
-                                  S(listBottom + 48), &st);
-    AddControl(dlg, L"STATIC",
-               L"Input to switch each monitor to when this layout is applied, including monitors the layout "
-               L"turns off. Needs DDC/CI turned on in the monitor's own menu.",
-               0, 12, 10, 516, 44, 0, font);
-    if (cfg.inputs.empty())
-        AddControl(dlg, L"STATIC", L"(no monitors connected)", 0, 12, top + 4, 516, 20, 0, font);
-
-    static const UINT32 kCommon[] = {0x0F, 0x10, 0x11, 0x12, 0x03, 0x01};
-    for (size_t i = 0; i < cfg.inputs.size(); ++i) {
-        const InputRec& r = cfg.inputs[i];
-        const MonitorScan* s = nullptr;
-        for (auto& m : scan)
-            if (_wcsicmp(m.id.c_str(), r.monitorId) == 0) s = &m;
-
-        bool inLayout = false, isConnected = false;
-        for (auto& id : cfg.monitorIds)
-            if (_wcsicmp(id.c_str(), r.monitorId) == 0) inLayout = true;
-        for (auto& cm : connected)
-            if (_wcsicmp(cm.id.c_str(), r.monitorId) == 0) isConnected = true;
-
-        std::wstring label = s ? s->name : r.name;
-        if (!inLayout) label += L" - off in layout";
-        if (!isConnected && !s) label += L" (not connected)";
-        else if (s && !s->current) label += L" (no DDC/CI)";
-        int y = top + (int)i * rowH;
-        AddControl(dlg, L"STATIC", label.c_str(), SS_ENDELLIPSIS | SS_NOPREFIX, 12, y + 4, 260, 20, 0, font);
-        HWND c = AddControl(dlg, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 278, y, 250, 240, 0,
-                            font);
-
-        // Choices: what the monitor reports, else the common MCCS codes; plus the saved and current values.
-        std::vector<UINT32> codes;
-        if (s && !s->inputs.empty())
-            codes = s->inputs;
-        else
-            codes = CachedInputList(r.monitorId);  // monitor is off now: list from when it was last on
-        if (codes.empty()) codes.assign(std::begin(kCommon), std::end(kCommon));
-        for (UINT32 extra : {r.code, s ? s->current : 0u})
-            if (extra && std::find(codes.begin(), codes.end(), extra) == codes.end()) codes.push_back(extra);
-
-        auto add = [&](const std::wstring& text, UINT32 code) {
-            LRESULT idx = SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)text.c_str());
-            SendMessageW(c, CB_SETITEMDATA, idx, code);
-            if (code == r.code) SendMessageW(c, CB_SETCURSEL, idx, 0);
-        };
-        add(L"Don't change", 0);
-        for (UINT32 code : codes)
-            add(InputName(code) + (s && s->current == code ? L"  - now" : L""), code);
-        st.combos.push_back(c);
+    // Size for the biggest case: every monitor any layout knows, plus everything connected now
+    // ("Update with current" can only bring in monitors from those).
+    std::vector<std::wstring> ids;
+    auto addId = [&](const std::wstring& id) {
+        for (auto& x : ids)
+            if (_wcsicmp(x.c_str(), id.c_str()) == 0) return;
+        ids.push_back(id);
+    };
+    size_t descLines = std::max<size_t>(1, st.connected.size());
+    for (auto& c : st.connected) addId(c.id);
+    for (auto& le : st.e) {
+        size_t active = 0;
+        for (auto& p : le.cfg.paths)
+            if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) ++active;
+        descLines = std::max(descLines, active);
+        for (auto& r : le.cfg.inputs) addId(r.monitorId);
     }
-    AddControl(dlg, L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, 356, listBottom + 8, 84, 28, IDOK, font);
-    AddControl(dlg, L"BUTTON", L"Cancel", WS_TABSTOP, 444, listBottom + 8, 84, 28, IDCANCEL, font);
+    int rows = std::max<int>(1, (int)ids.size());
 
-    RunDialog(dlg, st.combos.empty() ? nullptr : st.combos[0], st.done);
-    DeleteObject(font);
-    if (!st.ok) return true;
-    for (size_t i = 0; i < cfg.inputs.size() && i < st.result.size(); ++i) cfg.inputs[i].code = st.result[i];
-    return WriteProfile(name, cfg, err);
+    const int W = 680, listW = 200;
+    st.paneX = 12 + listW + 12;
+    st.paneW = W - 12 - st.paneX;
+    int y = 12;
+    int descY = y, descH = (int)(descLines + 1) * 18 + 4;
+    y += descH + 8;
+    int btnY = y;
+    y += 26 + 14;
+    int hkY = y;
+    y += 24 + 16;
+    int hdrY = y;
+    y += 26;
+    st.rowsTop = y;
+    int paneBottom = y + rows * kInputRowH;
+    int bottomY = paneBottom + 12;
+    int H = bottomY + 28 + 12;
+
+    st.font = DialogFont();
+    st.dlg = CreateDialogWindow(L"MonitorProfilesEdit", L"Edit layouts", S(W), S(H), &st);
+    st.list = AddControl(st.dlg, L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 12,
+                         12, listW, paneBottom - 12, IDC_EL_LIST, st.font, WS_EX_CLIENTEDGE);
+    st.desc = AddControl(st.dlg, L"STATIC", L"", SS_NOPREFIX, st.paneX, descY, st.paneW, descH, 0, st.font);
+    st.rename = AddControl(st.dlg, L"BUTTON", L"&Rename...", WS_TABSTOP, st.paneX, btnY, 96, 26, IDC_EL_RENAME,
+                           st.font);
+    st.update = AddControl(st.dlg, L"BUTTON", L"&Update with current", WS_TABSTOP, st.paneX + 102, btnY, 150, 26,
+                           IDC_EL_UPDATE, st.font);
+    st.del = AddControl(st.dlg, L"BUTTON", L"&Delete", WS_TABSTOP, st.paneX + 258, btnY, 80, 26, IDC_EL_DELETE,
+                        st.font);
+    AddControl(st.dlg, L"STATIC", L"Hotkey:", 0, st.paneX, hkY + 3, 60, 20, 0, st.font);
+    st.hotkey = AddControl(st.dlg, HOTKEY_CLASSW, L"", WS_TABSTOP, st.paneX + 64, hkY, 150, 24, 0, st.font,
+                           WS_EX_CLIENTEDGE);
+    // Refuse bare keys and Shift-only combos; Windows would otherwise steal ordinary typing.
+    SendMessageW(st.hotkey, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, MAKELPARAM(HOTKEYF_CONTROL | HOTKEYF_ALT, 0));
+    st.hkClear = AddControl(st.dlg, L"BUTTON", L"Clear", WS_TABSTOP, st.paneX + 220, hkY, 68, 24, IDC_EL_HKCLEAR,
+                            st.font);
+    st.inputsHdr = AddControl(st.dlg, L"STATIC", L"", SS_NOPREFIX, st.paneX, hdrY, st.paneW, 20, 0, st.font);
+    st.hkEnable = AddControl(st.dlg, L"BUTTON", L"Enable global &hotkeys", WS_TABSTOP | BS_AUTOCHECKBOX, 12,
+                             bottomY + 4, 300, 22, IDC_EL_HKENABLE, st.font);
+    SendMessageW(st.hkEnable, BM_SETCHECK, HotkeysEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+    AddControl(st.dlg, L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, W - 12 - 84 - 4 - 84, bottomY, 84, 28, IDOK,
+               st.font);
+    AddControl(st.dlg, L"BUTTON", L"Cancel", WS_TABSTOP, W - 12 - 84, bottomY, 84, 28, IDCANCEL, st.font);
+
+    st.sel = st.e.empty() ? -1 : 0;
+    FillList(&st);
+    ShowPane(&st);
+
+    Ddc();  // load dxva2.dll here, so the worker thread only reads the function table
+    st.job = new ScanJob;
+    st.job->notify = st.dlg;
+    HANDLE th = CreateThread(nullptr, 0, ScanThread, st.job, 0, nullptr);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        st.job->refs = 1;  // no thread: show what we have
+        st.scanned = true;
+        ShowPane(&st);
+    }
+
+    RunDialog(st.dlg, st.list, st.done);
+    ReleaseScanJob(st.job);
+    DeleteObject(st.font);
+    if (!st.ok) return L"";
+    SetSetting(L"HotkeysEnabled", st.hotkeysOn ? 1 : 0);
+    return CommitLayoutEdits(st.e);
 }
 
 // ---------------------------------------------------------------------------
@@ -1235,13 +1494,9 @@ static bool SetupInputs(const std::wstring& name, std::wstring& err) {
 enum {
     ID_SAVE = 1000,
     ID_AUTOSTART,
-    ID_HOTKEY_SETUP,
+    ID_EDIT,
     ID_EXIT,
     ID_APPLY_BASE = 2000,   // + profile index
-    ID_DELETE_BASE = 3000,  // + profile index
-    ID_RENAME_BASE = 4000,  // + profile index
-    ID_OVERWRITE_BASE = 5000,
-    ID_INPUTS_BASE = 6000,
     HOTKEY_BASE = 100,
 };
 
@@ -1329,20 +1584,11 @@ static void ShowMenuImpl() {
 
     HMENU m = CreatePopupMenu();
     HMENU opt = CreatePopupMenu();
-    HMENU del = CreatePopupMenu();
-    HMENU ren = CreatePopupMenu();
-    HMENU ovr = CreatePopupMenu();
-    HMENU inp = CreatePopupMenu();
 
     // Options submenu: everything that is not "switch to a layout".
-    UINT sub = g_profiles.empty() ? MF_GRAYED : 0;
     AppendMenuW(opt, MF_STRING, ID_SAVE, L"Save current layout as...");
-    AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)ovr, L"Update layout with current");
-    AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)inp, L"Monitor inputs");
-    AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)ren, L"Rename");
-    AppendMenuW(opt, MF_POPUP | sub, (UINT_PTR)del, L"Delete");
+    AppendMenuW(opt, MF_STRING | (g_profiles.empty() ? MF_GRAYED : 0), ID_EDIT, L"Edit layouts...");
     AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(opt, MF_STRING, ID_HOTKEY_SETUP, L"Hotkeys...");
     AppendMenuW(opt, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, L"Start with Windows");
 
     AppendMenuW(m, MF_POPUP, (UINT_PTR)opt, L"Options");
@@ -1361,10 +1607,6 @@ static void ShowMenuImpl() {
         }
         if (g_hotkeys[i]) label += L"\t" + HotkeyText(g_hotkeys[i]) + (g_hotkeyOk[i] ? L"" : L" (in use)");
         AppendMenuW(m, MF_STRING | (current ? MF_CHECKED : 0), ID_APPLY_BASE + i, label.c_str());
-        AppendMenuW(del, MF_STRING, ID_DELETE_BASE + i, g_profiles[i].c_str());
-        AppendMenuW(ren, MF_STRING, ID_RENAME_BASE + i, g_profiles[i].c_str());
-        AppendMenuW(ovr, MF_STRING, ID_OVERWRITE_BASE + i, g_profiles[i].c_str());
-        AppendMenuW(inp, MF_STRING, ID_INPUTS_BASE + i, (g_profiles[i] + L"...").c_str());
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
@@ -1381,47 +1623,15 @@ static void ShowMenuImpl() {
         if (PromptText(L"Save monitor layout", L"Name for the current monitor layout:", name)) DoSave(name);
     } else if (cmd == ID_AUTOSTART) {
         SetAutostart(!AutostartEnabled());
-    } else if (cmd == ID_HOTKEY_SETUP) {
-        std::vector<std::wstring> profiles = g_profiles;
-        std::vector<WORD> keys;
-        for (size_t i = 0; i < profiles.size(); ++i) keys.push_back(GetProfileHotkey(profiles[i], i));
+    } else if (cmd == ID_EDIT) {
         UnregisterHotkeys();  // so pressing a combination in the dialog doesn't trigger it
-        SetupHotkeys(profiles, keys);
+        std::wstring err = EditLayouts(g_profiles);
         RefreshProfilesAndHotkeys();
+        if (!err.empty()) Notify(L"Some changes were not saved", err, true);
     } else if (cmd == ID_EXIT) {
         DestroyWindow(g_wnd);
     } else if (cmd >= ID_APPLY_BASE && cmd < ID_APPLY_BASE + 1000) {
         DoApply(cmd - ID_APPLY_BASE);
-    } else if (cmd >= ID_DELETE_BASE && cmd < ID_DELETE_BASE + 1000) {
-        const auto& n = g_profiles[cmd - ID_DELETE_BASE];
-        if (MessageBoxW(g_wnd, (L"Delete layout \"" + n + L"\"?").c_str(), L"Monitor Profiles",
-                        MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES) {
-            DeleteFileW(ProfilePath(n).c_str());
-            DeleteProfileHotkey(n);
-            RefreshProfilesAndHotkeys();
-        }
-    } else if (cmd >= ID_RENAME_BASE && cmd < ID_RENAME_BASE + 1000) {
-        std::wstring old = g_profiles[cmd - ID_RENAME_BASE], name = old;
-        if (PromptText(L"Rename layout", L"New name:", name)) {
-            name = SanitizeName(name);
-            if (!name.empty() && name != old) {
-                if (MoveFileExW(ProfilePath(old).c_str(), ProfilePath(name).c_str(), 0)) {
-                    RenameProfileHotkey(old, name);
-                    RefreshProfilesAndHotkeys();
-                }
-                else
-                    Notify(L"Rename failed", L"A layout with that name may already exist.", true);
-            }
-        }
-    } else if (cmd >= ID_OVERWRITE_BASE && cmd < ID_OVERWRITE_BASE + 1000) {
-        std::wstring err, n = g_profiles[cmd - ID_OVERWRITE_BASE];
-        if (SaveProfile(n, err, true))
-            Notify(L"Layout updated", n);
-        else
-            Notify(L"Save failed", err, true);
-    } else if (cmd >= ID_INPUTS_BASE && cmd < ID_INPUTS_BASE + 1000) {
-        std::wstring err, n = g_profiles[cmd - ID_INPUTS_BASE];
-        if (!SetupInputs(n, err)) Notify(L"Could not change monitor inputs", err, true);
     }
 }
 

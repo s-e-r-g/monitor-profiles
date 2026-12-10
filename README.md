@@ -31,19 +31,25 @@ Exit
 
 ```
 Save current layout as...
-Update layout with current   >
-Monitor inputs               >
-Rename                       >
-Delete                       >
-------------------------------
-Hotkeys...
+Edit layouts...
+-------------------------
 Start with Windows
 ```
 
 - Click a layout to apply it. The tick marks the layout that matches the current setup.
 - **Options > Save current layout as...** stores what is on screen now.
-- **Options > Update layout with current** overwrites an existing layout with the current setup (keeping its monitor input choices).
-- **Options > Monitor inputs** picks, per monitor, which input to switch to when the layout is applied (see below).
+- **Options > Edit layouts...** opens one window for all saved layouts (see below).
+
+### Edit layouts
+
+The list on the left shows every saved layout; *(current)* marks the one on screen now. For the selected layout the window shows:
+
+- its monitors: resolution, position, refresh rate, rotation and which one is primary;
+- **Rename...**, **Update with current** (replace the layout with what is on screen now, keeping its input choices) and **Delete**;
+- its **Hotkey**, plus **Enable global hotkeys** at the bottom;
+- the input each monitor is switched to when the layout is applied (see [Monitor inputs](#monitor-inputs)).
+
+Nothing is saved until you press **OK**; **Cancel** throws all changes away. The window opens straight away and reads the monitors over DDC/CI in the background (this can take a second per monitor); until that is done the inputs section says *Reading monitors over DDC/CI...* and **Update with current** is unavailable.
 
 ### Example: desk and laptop setups
 
@@ -56,9 +62,9 @@ Start with Windows
 
 Saving a layout also records the input each monitor is showing. When the layout is applied, any monitor that is on a different input is switched back to it (after the layout itself is applied).
 
-**Options > Monitor inputs > *layout*...** shows every monitor in the layout, plus every other connected monitor (marked *off in layout*), with the inputs it reports over DDC/CI. Choose an input, or **Don't change** to leave that monitor alone. For example, a `Laptop on big screen` layout can switch the shared monitor to `HDMI 2` where the laptop is plugged in.
+**Options > Edit layouts...** shows, for the selected layout, every monitor in the layout, plus every other connected monitor (marked *off in layout*), with the inputs it reports over DDC/CI. Choose an input, or **Don't change** to leave that monitor alone. For example, a `Laptop on big screen` layout can switch the shared monitor to `HDMI 2` where the laptop is plugged in.
 
-Monitors that the layout turns off are handled too. Windows only talks DDC/CI to monitors that are part of the desktop, so their input is switched *before* the layout is applied. If such a monitor is already off when you apply the layout, the desktop is briefly extended onto all connected monitors to reach it (one extra screen flicker). For a monitor that is off while you open the dialog, the input list remembered from the last time it was on is shown.
+Monitors that the layout turns off are handled too. Windows only talks DDC/CI to monitors that are part of the desktop, so their input is switched *before* the layout is applied. If such a monitor is already off when you apply the layout, the desktop is briefly extended onto all connected monitors to reach it (one extra screen flicker). For a monitor that is off while you open the window, the input list remembered from the last time it was on is shown.
 
 Notes:
 
@@ -69,11 +75,11 @@ Notes:
 
 ## Hotkeys
 
-Hotkeys are off by default. Open **Options > Hotkeys...**:
+Hotkeys are off by default. Open **Options > Edit layouts...**:
 
 - Tick **Enable global hotkeys**.
-- Click the box next to a layout and press a combination, e.g. `Ctrl+Alt+D` for `Desk`. Combinations must include Ctrl and/or Alt.
-- **Clear** removes a layout's hotkey.
+- Select a layout, click the **Hotkey** box and press a combination, e.g. `Ctrl+Alt+D` for `Desk`. Combinations must include Ctrl and/or Alt.
+- **Clear** removes the layout's hotkey.
 
 Until you change them, layouts 1–9 (menu order) get `Ctrl+Alt+1` … `Ctrl+Alt+9`. If another program already owns a combination, the menu shows `(in use)` next to it.
 
