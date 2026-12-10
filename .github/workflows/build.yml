@@ -24,8 +24,8 @@ jobs:
         with:
           name: MonitorProfiles
           path: |
-            MonitorProfiles.exe
-            out/*.exe
+            build/MonitorProfiles.exe
+            build/MonitorProfiles-Setup-*.exe
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -33,7 +33,7 @@ jobs:
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" --title "Monitor Profiles ${GITHUB_REF_NAME#v}" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" MonitorProfiles.exe out/*.exe --clobber
+          gh release upload "$GITHUB_REF_NAME" build/MonitorProfiles.exe build/MonitorProfiles-Setup-*.exe --clobber
 
   msvc:
     name: MSVC compile check
@@ -44,5 +44,6 @@ jobs:
       - name: Compile
         shell: cmd
         run: |
-          rc /nologo /fo app.res app.rc
-          cl /nologo /O1 /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE main.cpp app.res /Fe:MonitorProfiles.exe /link /SUBSYSTEM:WINDOWS user32.lib shell32.lib gdi32.lib advapi32.lib comctl32.lib
+          mkdir build
+          rc /nologo /fo build\app.res app.rc
+          cl /nologo /O1 /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE main.cpp build\app.res /Fo:build\ /Fe:build\MonitorProfiles.exe /link /SUBSYSTEM:WINDOWS user32.lib shell32.lib gdi32.lib advapi32.lib comctl32.lib

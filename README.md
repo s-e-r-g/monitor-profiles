@@ -131,7 +131,7 @@ Needs Docker Desktop. Builds the exe and the installer in a Linux container with
 .\build-docker.ps1
 ```
 
-Output: `MonitorProfiles.exe` and `out\MonitorProfiles-Setup-<version>.exe`.
+Output goes to `build\`: `MonitorProfiles.exe` and `MonitorProfiles-Setup-<version>.exe`.
 
 The same image is a VS Code dev container: open the folder and choose **Reopen in Container**, then run `sh build.sh`.
 

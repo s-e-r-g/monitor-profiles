@@ -14,7 +14,7 @@ Unicode true
 !define RUNKEY    "Software\Microsoft\Windows\CurrentVersion\Run"
 
 Name "${APPNAME}"
-OutFile "out\MonitorProfiles-Setup-${VERSION}.exe"
+OutFile "build\MonitorProfiles-Setup-${VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\MonitorProfiles"
 InstallDirRegKey HKCU "${UNINSTKEY}" "InstallLocation"
 RequestExecutionLevel user          ; per-user install, no admin prompt
@@ -71,11 +71,11 @@ Section "!${APPNAME}" SecMain
   SetOutPath "$INSTDIR"
   !insertmacro CloseRunning
   ClearErrors
-  File "MonitorProfiles.exe"
+  File "build\MonitorProfiles.exe"
   ${If} ${Errors}
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Cannot write $INSTDIR\${APPEXE}.$\r$\nClose ${APPNAME} from the tray and click Retry." IDRETRY +2
     Abort
-    File "MonitorProfiles.exe"
+    File "build\MonitorProfiles.exe"
   ${EndIf}
   File "app.ico"
   File "LICENSE.txt"

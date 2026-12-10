@@ -1,5 +1,5 @@
 # Build MonitorProfiles.exe and the installer in the dev container image (needs Docker Desktop).
-# Output: MonitorProfiles.exe and out\MonitorProfiles-Setup-<version>.exe
+# Output: build\MonitorProfiles.exe and build\MonitorProfiles-Setup-<version>.exe
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 docker build -t monitor-profiles-build .devcontainer

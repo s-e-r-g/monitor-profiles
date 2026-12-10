@@ -1,4 +1,1 @@
-MonitorProfiles.exe
-*.res
-*.obj
-out/
+build/
