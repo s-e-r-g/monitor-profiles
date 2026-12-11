@@ -90,7 +90,7 @@ unless it is under [Future / deferred](#11-future--deferred).
   - it was remembered as not answering when it was last on;
   - it is a laptop's built-in panel (internal, eDP, LVDS or UDI-embedded output), with the lid open or closed.
 - **R7.3.5** Row labels: `N   Name`, plus `- off in layout`, plus `(not connected)`, `(no DDC/CI)` or `(not connected, no DDC/CI)`.
-- **R7.3.6** Input names follow MCCS (`0x0F` DisplayPort 1, `0x10` DisplayPort 2, `0x11` HDMI 1, `0x12` HDMI 2, …); unknown vendor codes show as `Input 0x1B`.
+- **R7.3.6** Input names follow MCCS (`0x0F` DisplayPort 1, `0x10` DisplayPort 2, `0x11` HDMI 1, `0x12` HDMI 2, …); `0x1B` on a Dell monitor (PnP id `DEL`) is USB-C and shows as `USB-C (0x1B)`; other vendor codes show as `Input 0x1B`.
 - **R7.3.7** Every scan stores each monitor's input list; a monitor that is on but does not answer is stored with an empty list (meaning "no DDC/CI"). A later scan that gets an answer replaces it.
 
 ### 7.4 Display changes while the window is open

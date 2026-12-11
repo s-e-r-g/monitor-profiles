@@ -371,8 +371,15 @@ static std::vector<UINT32> ReadInputList(HANDLE h) {
     return ParseInputCodes(caps);
 }
 
-// MCCS 2.2 names for VCP 0x60 values. Vendors add their own above 0x12 (e.g. USB-C is often 0x1B).
-static std::wstring InputName(UINT32 code) {
+// True for a Dell monitor: its device path carries the PnP manufacturer id DEL ("\\?\DISPLAY#DELA0B8#...").
+static bool IsDellMonitor(const std::wstring& monitorId) {
+    std::wstring u = monitorId;
+    for (auto& ch : u) ch = towupper(ch);
+    return u.find(L"DISPLAY#DEL") != std::wstring::npos || u.find(L"DISPLAY\\DEL") != std::wstring::npos;
+}
+
+// MCCS 2.2 names for VCP 0x60 values. Vendors add their own above 0x12; Dell uses 0x1B for USB-C.
+static std::wstring InputName(UINT32 code, const std::wstring& monitorId = L"") {
     static const WCHAR* names[] = {nullptr,       L"VGA 1",       L"VGA 2",       L"DVI 1",       L"DVI 2",
                                    L"Composite 1", L"Composite 2", L"S-Video 1",   L"S-Video 2",   L"Tuner 1",
                                    L"Tuner 2",     L"Tuner 3",     L"Component 1", L"Component 2", L"Component 3",
@@ -380,6 +387,7 @@ static std::wstring InputName(UINT32 code) {
     WCHAR hex[16];
     swprintf(hex, 16, L"0x%02X", code);
     if (code < sizeof(names) / sizeof(names[0]) && names[code]) return std::wstring(names[code]) + L" (" + hex + L")";
+    if (code == 0x1B && IsDellMonitor(monitorId)) return std::wstring(L"USB-C (") + hex + L")";
     return std::wstring(L"Input ") + hex;
 }
 
@@ -599,7 +607,7 @@ static bool ApplyInputs(const std::vector<InputRec>& recs, std::wstring& err) {
     }
     for (auto* r : pending) {
         if (!err.empty()) err += L" ";
-        err += std::wstring(r->name) + L": could not switch to " + InputName(r->code) + L".";
+        err += std::wstring(r->name) + L": could not switch to " + InputName(r->code, r->monitorId) + L".";
     }
     if (!pending.empty()) err += L" Is DDC/CI enabled in the monitor's menu?";
     return pending.empty();
@@ -1360,7 +1368,7 @@ static void PaintPicture(EditDlgState* st, HDC dc, const RECT& rc) {
             if (o.x == m.x && o.y == m.y && o.w == m.w && o.h == m.h) add(L"duplicate");
         if (!isConnected(m.id)) add(L"not connected");
         if (!extra.empty()) line(extra, 2);
-        if (UINT32 c = inputOf(m.id)) line(L"→ " + InputName(c), 1);
+        if (UINT32 c = inputOf(m.id)) line(L"→ " + InputName(c, m.id), 1);
         on.push_back(m);
     }
     std::vector<const InputRec*> off;  // monitors this layout turns off
@@ -1417,7 +1425,7 @@ static void PaintPicture(EditDlgState* st, HDC dc, const RECT& rc) {
         if (x + offW > rc.right - pad) break;
         RECT b = {x, rc.bottom - pad - offH, x + offW, rc.bottom - pad};
         std::vector<std::wstring> lines = {NumberText(r->monitorId) + L"  " + r->name + L" - off"};
-        if (r->code) lines.push_back(L"→ " + InputName(r->code));
+        if (r->code) lines.push_back(L"→ " + InputName(r->code, r->monitorId));
         DrawMonitorBox(dc, st, b, L"", lines, _wcsicmp(st->selMon.c_str(), r->monitorId) == 0, true);
         st->hits.push_back({b, r->monitorId});
         x += offW + S(8);
@@ -1658,7 +1666,7 @@ static void FillInputCombo(HWND c, const InputRec& r, const MonitorScan* s, bool
         if (code == r.code) SendMessageW(c, CB_SETCURSEL, idx, 0);
     };
     add(L"Don't change", 0);
-    for (UINT32 code : codes) add(InputName(code) + (s && s->current == code ? L"  - now" : L""), code);
+    for (UINT32 code : codes) add(InputName(code, r.monitorId) + (s && s->current == code ? L"  - now" : L""), code);
 }
 
 // Pulls what the user changed in the right-hand pane back into the selected entry.
@@ -2396,11 +2404,11 @@ static int RunCli(int argc, wchar_t** argv) {
                 wprintf(L"     no DDC/CI reply (turn DDC/CI on in the monitor's menu)\n");
                 continue;
             }
-            wprintf(L"     current:   %ls\n", InputName(m.current).c_str());
+            wprintf(L"     current:   %ls\n", InputName(m.current, m.id).c_str());
             wprintf(L"     available: ");
             if (m.inputs.empty()) wprintf(L"(not listed by the monitor)");
             for (size_t k = 0; k < m.inputs.size(); ++k)
-                wprintf(L"%ls%ls", k ? L", " : L"", InputName(m.inputs[k]).c_str());
+                wprintf(L"%ls%ls", k ? L", " : L"", InputName(m.inputs[k], m.id).c_str());
             wprintf(L"\n");
         }
         for (auto& c : ConnectedMonitors())
@@ -2419,6 +2427,7 @@ static int RunCli(int argc, wchar_t** argv) {
         const PhysMon* target = nullptr;
         for (auto& m : mons)
             if (idx && MonitorNumber(m.id) == idx) target = &m;
+        std::wstring targetId = target ? target->id : L"";
         if (!*c || *end || code == 0 || code > 0xFF)
             err = L"Input code must be a hex number from --monitors, e.g. 0x11";
         else if (!target)
@@ -2427,7 +2436,7 @@ static int RunCli(int argc, wchar_t** argv) {
             err = target->name + L" did not accept the input change (is DDC/CI on?)";
         ClosePhysicalMonitors(mons);
         if (err.empty()) {
-            wprintf(L"\nSwitched monitor %lu to %ls\n", idx, InputName((UINT32)code).c_str());
+            wprintf(L"\nSwitched monitor %lu to %ls\n", idx, InputName((UINT32)code, targetId).c_str());
             return 0;
         }
     } else {

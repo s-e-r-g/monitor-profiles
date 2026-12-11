@@ -73,7 +73,7 @@ Monitors that the layout turns off are handled too. Windows only talks DDC/CI to
 Notes:
 
 - DDC/CI must be turned on in the monitor's own on-screen menu. Monitors that don't answer are shown as *(no DDC/CI)*.
-- Input codes follow the MCCS standard (`0x0F` DisplayPort 1, `0x10` DisplayPort 2, `0x11` HDMI 1, `0x12` HDMI 2). Vendors use their own codes for others, e.g. USB-C is often `0x1B`, and shown as *Input 0x1B*.
+- Input codes follow the MCCS standard (`0x0F` DisplayPort 1, `0x10` DisplayPort 2, `0x11` HDMI 1, `0x12` HDMI 2). Vendors use their own codes for others; these show as *Input 0x1B*, except `0x1B` on Dell monitors, which is USB-C and shown as *USB-C (0x1B)*.
 - Once a monitor is switched to another computer, Windows may drop it from the desktop. Some monitors stop listening to DDC/CI on inactive inputs, so switching back from this PC may not work on every model.
 - Docks, KVMs and DisplayLink adapters often don't pass DDC/CI through.
 
